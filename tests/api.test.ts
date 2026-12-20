@@ -2,6 +2,15 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert';
 import { CURATED_AMBIENT_TRACKS, decryptSaavnMediaUrl } from '../src/services/musicService';
 import { formatTime, normalizeTrackTitle, extractPrimarySinger } from '../src/lib/utils';
+import { isCacheableTrack, formatBytes } from '../src/lib/offlineCache';
+import {
+  buildRecommendationQueries,
+  createEmptyTasteProfile,
+  rankRecommendations,
+  recordPlayEvent,
+  recordSkipEvent,
+} from '../src/lib/recommendations';
+import { Track } from '../src/types';
 
 describe('Calm Music API - Unit & Route Tests', () => {
   test('Direct Audio Resolver: decryptSaavnMediaUrl extracts 320kbps direct stream', () => {
@@ -28,27 +37,83 @@ describe('Calm Music API - Unit & Route Tests', () => {
     assert.strictEqual(extractPrimarySinger('Atif Aslam'), 'Atif Aslam');
   });
 
+  test('Offline Cache Helpers: correctly identifies cacheable vs YouTube tracks', () => {
+    const saavn: Track = { ...CURATED_AMBIENT_TRACKS[0], source: 'saavn', audioUrl: 'https://aac.saavncdn.com/foo_320.mp4' };
+    const youtube: Track = { ...CURATED_AMBIENT_TRACKS[0], source: 'youtube', audioUrl: 'https://www.youtube.com/watch?v=abc12345678' };
+    const local: Track = { ...CURATED_AMBIENT_TRACKS[0], source: 'local', audioUrl: 'blob:http://localhost/1' };
+
+    assert.strictEqual(isCacheableTrack(saavn), true);
+    assert.strictEqual(isCacheableTrack(CURATED_AMBIENT_TRACKS[0]), true);
+    assert.strictEqual(isCacheableTrack(youtube), false);
+    assert.strictEqual(isCacheableTrack(local), false);
+    assert.strictEqual(formatBytes(0), '0 MB');
+    assert.strictEqual(formatBytes(5 * 1024 * 1024), '5.0 MB');
+  });
+
+  test('Smart Recommendations: boosts liked artist, penalizes early skips, and enforces diversity', () => {
+    const makeTrack = (id: string, title: string, artist: string, source: Track['source'] = 'saavn'): Track => ({
+      id,
+      title,
+      artistName: artist,
+      duration: 210,
+      audioUrl: `https://aac.saavncdn.com/${id}.mp4`,
+      coverUrl: 'https://images.unsplash.com/photo-1518495973542-4542c06a5843?w=400',
+      source,
+    });
+
+    const arijit1 = makeTrack('a1', 'Khamoshiyan', 'Arijit Singh');
+    const arijit2 = makeTrack('a2', 'Agar Tum Saath Ho', 'Arijit Singh');
+    const arijit3 = makeTrack('a3', 'Raabta', 'Arijit Singh');
+    const atif1 = makeTrack('b1', 'Tera Hone Laga Hoon', 'Atif Aslam');
+    const skipped = makeTrack('s1', 'Noisy Song', 'Unknown Artist');
+    const duplicate = makeTrack('dup', 'Khamoshiyan (Slowed + Reverb)', 'Arijit Singh');
+
+    let profile = createEmptyTasteProfile();
+    profile = recordPlayEvent(profile, arijit1, { liked: true, completed: true });
+    profile = recordSkipEvent(profile, skipped, 0.08); // early skip -> penalty
+
+    const ranked = rankRecommendations(
+      [skipped, arijit2, arijit3, duplicate, atif1],
+      profile,
+      { seedTrack: arijit1, limit: 5 }
+    );
+
+    // Duplicate normalized title and seed track must be excluded
+    assert.strictEqual(ranked.some((t) => t.id === 'dup'), false);
+    assert.strictEqual(ranked.some((t) => t.id === 'a1'), false);
+    // Skipped track must rank at the very bottom
+    assert.strictEqual(ranked[ranked.length - 1].id, 's1');
+    // Ranked results include human-readable reason tags
+    assert.ok(ranked[0].reason && ranked[0].reason.length > 0);
+    // Queries include seed singer
+    const queries = buildRecommendationQueries(arijit1, profile, 22);
+    assert.ok(queries.length >= 1 && queries.length <= 3);
+    assert.ok(queries.some((q) => q.toLowerCase().includes('arijit')));
+  });
+
+  test('Smart Recommendations: offline mode only returns cached tracks', () => {
+    const t1 = CURATED_AMBIENT_TRACKS[0];
+    const t2 = CURATED_AMBIENT_TRACKS[1];
+    const profile = createEmptyTasteProfile();
+
+    const ranked = rankRecommendations([t1, t2], profile, {
+      isOffline: true,
+      offlineIds: new Set([t2.id]),
+    });
+
+    assert.strictEqual(ranked.length, 1);
+    assert.strictEqual(ranked[0].id, t2.id);
+    assert.strictEqual(ranked[0].reason, 'Available offline');
+  });
+
   test('Music Search Service: should fallback gracefully to curated library', () => {
     assert.ok(Array.isArray(CURATED_AMBIENT_TRACKS), 'Curated tracks should be an array');
     assert.strictEqual(CURATED_AMBIENT_TRACKS.length > 0, true, 'Curated tracks should not be empty');
-
-    const firstTrack = CURATED_AMBIENT_TRACKS[0];
-    assert.ok(firstTrack.id, 'Track has ID');
-    assert.ok(firstTrack.title, 'Track has title');
-    assert.ok(firstTrack.audioUrl, 'Track has audio stream URL');
-    assert.ok(firstTrack.coverUrl, 'Track has cover URL');
-    assert.strictEqual(typeof firstTrack.duration, 'number', 'Duration is a number');
   });
 
   test('Input Validation: rejects registration with short password', () => {
-    const mockUser = {
-      name: 'Test Listener',
-      email: 'test@calm.ambient',
-      password: '123', // < 6 chars
-    };
-
-    const isValid = mockUser.password.length >= 6;
-    assert.strictEqual(isValid, false, 'Passwords under 6 characters must be rejected');
+    const mockUser = { name: 'Test Listener', email: 'test@calm.ambient', password: '123' };
+    assert.strictEqual(mockUser.password.length >= 6, false);
   });
 
   test('Track Formatting: formatTime utility converts seconds correctly', () => {

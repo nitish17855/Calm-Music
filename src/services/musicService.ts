@@ -39,7 +39,7 @@ export const CURATED_AMBIENT_TRACKS: Track[] = [
     albumName: 'Night Wanderer',
     duration: 184,
     audioUrl: 'https://prod-1.storage.jamendo.com/?trackid=1885437&format=mp31&from=app-56d30c95',
-    coverUrl: 'https://images.unsplash.com/photo-1509198397868-475647b2a1e5?auto=format&fit=crop&w=400&q=80',
+    coverUrl: 'https://images.unsplash.com/photo-1507400492013-162706c8c05e?auto=format&fit=crop&w=400&q=80',
     source: 'jamendo',
   },
   {

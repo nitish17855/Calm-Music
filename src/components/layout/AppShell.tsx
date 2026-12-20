@@ -1,13 +1,12 @@
 "use client";
 
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState } from 'react';
 import { usePlayer } from '@/context/PlayerContext';
-import { useMood } from '@/context/MoodContext';
 import MoodBackground from '@/components/visuals/MoodBackground';
 import Navbar from '@/components/layout/Navbar';
 import PersistentPlayer from '@/components/player/PersistentPlayer';
 import AddToPlaylistModal from '@/components/playlist/AddToPlaylistModal';
-import { Eye, EyeOff, Compass } from 'lucide-react';
+import { WifiOff } from 'lucide-react';
 
 interface ZenContextType {
   isZenMode: boolean;
@@ -17,93 +16,47 @@ interface ZenContextType {
 
 const ZenContext = createContext<ZenContextType>({
   isZenMode: false,
-  toggleZenMode: () => {},
-  setZenMode: () => {},
+  toggleZenMode: () => { },
+  setZenMode: () => { },
 });
 
 export const useZen = () => useContext(ZenContext);
 
 export default function AppShell({ children }: { children: React.ReactNode }) {
-  const { audioEnergy } = usePlayer();
-  const { mood, drivePerspective, toggleDrivePerspective } = useMood();
+  const { audioEnergy, isOffline, offlineTrackIds } = usePlayer();
   const [isZenMode, setIsZenMode] = useState(false);
 
-  const toggleZenMode = () => setIsZenMode((prev) => !prev);
-
-  // Keyboard shortcuts:
-  // - 'Z' or 'Escape': toggle Zen / Scenic Mode
-  // - 'V': toggle BMW Driver POV vs Exterior Third-Person POV (when in Jungle Drive mode)
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement;
-      if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable) {
-        return;
-      }
-
-      if (e.code === 'KeyZ' || (e.code === 'Escape' && isZenMode)) {
-        e.preventDefault();
-        setIsZenMode((prev) => !prev);
-      } else if (e.code === 'KeyV' && mood === 'drive') {
-        e.preventDefault();
-        toggleDrivePerspective();
-      }
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isZenMode, mood, toggleDrivePerspective]);
-
   return (
-    <ZenContext.Provider value={{ isZenMode, toggleZenMode, setZenMode: setIsZenMode }}>
-      {/* Living background reacts gently to audio analyser energy */}
+    <ZenContext.Provider
+      value={{
+        isZenMode,
+        toggleZenMode: () => setIsZenMode((prev) => !prev),
+        setZenMode: setIsZenMode,
+      }}
+    >
+      {/* Ultra-light CSS ambient glow */}
       <MoodBackground audioEnergy={audioEnergy} />
 
-      {/* Persistent Navigation (fades out in Zen Mode) */}
-      <div
-        className={`transition-all duration-500 ${
-          isZenMode ? 'opacity-0 pointer-events-none -translate-y-4' : 'opacity-100'
-        }`}
-      >
-        <Navbar />
-      </div>
+      {/* Spotify-inspired Sidebar (Desktop) & Top/Bottom Nav (Mobile) */}
+      <Navbar />
 
-      {/* Floating Zen Controls (when UI is hidden) */}
-      {isZenMode && (
-        <div className="fixed top-5 right-5 z-50 flex items-center gap-2.5 animate-in fade-in zoom-in-95 duration-300">
-          {mood === 'drive' && (
-            <button
-              onClick={toggleDrivePerspective}
-              className="flex items-center gap-2 px-3.5 py-2 rounded-2xl glass-panel text-white text-xs font-medium shadow-2xl hover:scale-105 transition-all border border-emerald-500/30 bg-black/60"
-              title="Toggle BMW View: Driver Cockpit / Chase (Press V)"
-            >
-              <span>{drivePerspective === 'cockpit' ? '🚘 Cockpit View' : '🚗 Chase View'}</span>
-              <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-mono">V</span>
-            </button>
-          )}
-
-          <button
-            onClick={toggleZenMode}
-            className="flex items-center gap-2 px-4 py-2 rounded-2xl glass-panel text-white text-xs font-medium shadow-2xl hover:scale-105 transition-all border border-white/20 bg-black/60"
-            title="Restore user interface (or press Esc / Z)"
-          >
-            <Eye className="w-4 h-4 text-emerald-400" />
-            <span>Show Interface (Esc)</span>
-          </button>
+      {/* Offline Banner (only shown when connection drops) */}
+      {isOffline && (
+        <div className="fixed top-3 left-1/2 -translate-x-1/2 lg:left-[calc(50%+120px)] z-50 px-3.5 py-1.5 rounded-full bg-[#1a1d24]/95 border border-amber-400/30 text-amber-200 text-xs font-medium shadow-xl flex items-center gap-2">
+          <WifiOff className="w-3.5 h-3.5 text-amber-400" />
+          <span>
+            Offline mode • {offlineTrackIds.size} saved{' '}
+            {offlineTrackIds.size === 1 ? 'track' : 'tracks'} ready
+          </span>
         </div>
       )}
 
-      {/* Main Page Content (collapses smoothly in Zen Mode for unobstructed view of the car & landscape) */}
-      <main
-        className={`min-h-screen pb-32 transition-all duration-700 ease-in-out ${
-          isZenMode
-            ? 'opacity-0 pointer-events-none scale-95 blur-sm'
-            : 'opacity-100 scale-100 blur-0'
-        }`}
-      >
+      {/* Main Scrollable Content Canvas */}
+      <main className="min-h-screen lg:pl-60 pt-14 lg:pt-0 pb-36 lg:pb-28">
         {children}
       </main>
 
-      {/* Persistent Bottom Audio Player Bar remains accessible */}
+      {/* Persistent Spotify-style Bottom Audio Player */}
       <PersistentPlayer />
 
       {/* Global Add to Playlist Modal */}

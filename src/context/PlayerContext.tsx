@@ -1,9 +1,28 @@
 "use client";
 
 import React, { createContext, useContext, useState, useRef, useEffect, useCallback } from 'react';
-import { Track, RepeatMode } from '@/types';
+import { Track, RepeatMode, OfflineEntry, TasteProfile } from '@/types';
 import { CURATED_AMBIENT_TRACKS } from '@/services/musicService';
 import { normalizeTrackTitle, extractPrimarySinger } from '@/lib/utils';
+import {
+  cacheTrackAudio,
+  clearAllOfflineAudio,
+  getCachedAudioObjectUrl,
+  getOfflineEntries,
+  getOfflineStats,
+  getOfflineTrackIds,
+  isCacheableTrack,
+  removeCachedTrack,
+} from '@/lib/offlineCache';
+import {
+  buildRecommendationQueries,
+  createEmptyTasteProfile,
+  loadTasteProfile,
+  rankRecommendations,
+  recordPlayEvent,
+  recordSkipEvent,
+  saveTasteProfile,
+} from '@/lib/recommendations';
 
 interface PlayerContextType {
   currentTrack: Track | null;
@@ -20,6 +39,26 @@ interface PlayerContextType {
   autoplayPool: Track[];
   audioEnergy: number;
   frequencyData: number[];
+  bufferedPercent: number;
+
+  // Offline & caching
+  isOffline: boolean;
+  offlineTrackIds: Set<string>;
+  offlineEntries: OfflineEntry[];
+  offlineStorageBytes: number;
+  downloadingTrackIds: Set<string>;
+  isTrackCached: (trackId: string) => boolean;
+  saveTrackOffline: (track: Track) => Promise<{ ok: boolean; reason?: string }>;
+  removeTrackOffline: (trackId: string) => Promise<void>;
+  clearOfflineCache: () => Promise<void>;
+
+  // Smart recommendations & history
+  recentTracks: Track[];
+  recommendedTracks: Track[];
+  recommendationsLoading: boolean;
+  refreshRecommendations: (seed?: Track | null) => Promise<void>;
+  recordLikeSignal: (track: Track, isLiked: boolean) => void;
+  recordPlaylistSignal: (track: Track) => void;
 
   playTrack: (track: Track, newQueue?: Track[], newAutoplayPool?: Track[]) => void;
   playCustomStream: (url: string, title?: string, artist?: string) => void;
@@ -55,7 +94,7 @@ function extractYouTubeId(track: Track): string | null {
   return match ? match[1] : null;
 }
 
-// 44-byte silent WAV data URI to keep the mobile OS audio pipeline alive in background
+// 44-byte silent WAV data URI to keep mobile OS audio pipeline active for YouTube background playback
 const SILENT_AUDIO_URI =
   'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 
@@ -64,6 +103,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [currentTime, setCurrentTime] = useState<number>(0);
   const [duration, setDuration] = useState<number>(CURATED_AMBIENT_TRACKS[0].duration);
+  const [bufferedPercent, setBufferedPercent] = useState<number>(0);
   const [volume, setVolumeState] = useState<number>(0.8);
   const [isMuted, setIsMuted] = useState<boolean>(false);
   const [repeatMode, setRepeatMode] = useState<RepeatMode>('off');
@@ -75,58 +115,223 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const [audioEnergy, setAudioEnergy] = useState<number>(0);
   const [frequencyData, setFrequencyData] = useState<number[]>(new Array(16).fill(0.1));
 
+  // Offline caching state
+  const [isOffline, setIsOffline] = useState<boolean>(false);
+  const [offlineTrackIds, setOfflineTrackIds] = useState<Set<string>>(new Set());
+  const [offlineEntries, setOfflineEntries] = useState<OfflineEntry[]>([]);
+  const [offlineStorageBytes, setOfflineStorageBytes] = useState<number>(0);
+  const [downloadingTrackIds, setDownloadingTrackIds] = useState<Set<string>>(new Set());
+
+  // Smart recommendation & taste profile state
+  const [tasteProfile, setTasteProfile] = useState<TasteProfile>(createEmptyTasteProfile());
+  const [recommendedTracks, setRecommendedTracks] = useState<Track[]>(CURATED_AMBIENT_TRACKS);
+  const [recommendationsLoading, setRecommendationsLoading] = useState<boolean>(false);
+
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const sourceNodeRef = useRef<MediaElementAudioSourceNode | null>(null);
   const animationFrameRef = useRef<number | null>(null);
+  const activeObjectUrlRef = useRef<string | null>(null);
 
   // YouTube IFrame Player refs
   const ytPlayerRef = useRef<any>(null);
   const isYtReadyRef = useRef<boolean>(false);
   const pendingYtVideoIdRef = useRef<string | null>(null);
   const ytPollIntervalRef = useRef<NodeJS.Timeout | null>(null);
+
+  // Latest-state refs for async callbacks
   const nextTrackRef = useRef<() => void>(() => {});
   const repeatModeRef = useRef<RepeatMode>(repeatMode);
   const isPlayingRef = useRef<boolean>(isPlaying);
   const currentTrackRef = useRef<Track | null>(currentTrack);
+  const currentTimeRef = useRef<number>(currentTime);
+  const durationRef = useRef<number>(duration);
   const isAutoplayRef = useRef<boolean>(isAutoplay);
   const autoplayPoolRef = useRef<Track[]>([]);
   const queueRef = useRef<Track[]>(queue);
   const queueIndexRef = useRef<number>(queueIndex);
   const isShuffleRef = useRef<boolean>(isShuffle);
+  const isOfflineRef = useRef<boolean>(isOffline);
+  const offlineIdsRef = useRef<Set<string>>(offlineTrackIds);
+  const offlineEntriesRef = useRef<OfflineEntry[]>(offlineEntries);
+  const tasteProfileRef = useRef<TasteProfile>(tasteProfile);
+  const isPrefetchingRef = useRef<boolean>(false);
+  const prefetchedAudioIdsRef = useRef<Set<string>>(new Set());
 
-  useEffect(() => {
-    repeatModeRef.current = repeatMode;
-  }, [repeatMode]);
+  useEffect(() => { repeatModeRef.current = repeatMode; }, [repeatMode]);
+  useEffect(() => { isPlayingRef.current = isPlaying; }, [isPlaying]);
+  useEffect(() => { currentTrackRef.current = currentTrack; }, [currentTrack]);
+  useEffect(() => { currentTimeRef.current = currentTime; }, [currentTime]);
+  useEffect(() => { durationRef.current = duration; }, [duration]);
+  useEffect(() => { isAutoplayRef.current = isAutoplay; }, [isAutoplay]);
+  useEffect(() => { autoplayPoolRef.current = autoplayPool; }, [autoplayPool]);
+  useEffect(() => { queueRef.current = queue; }, [queue]);
+  useEffect(() => { queueIndexRef.current = queueIndex; }, [queueIndex]);
+  useEffect(() => { isShuffleRef.current = isShuffle; }, [isShuffle]);
+  useEffect(() => { isOfflineRef.current = isOffline; }, [isOffline]);
+  useEffect(() => { offlineIdsRef.current = offlineTrackIds; }, [offlineTrackIds]);
+  useEffect(() => { offlineEntriesRef.current = offlineEntries; }, [offlineEntries]);
+  useEffect(() => { tasteProfileRef.current = tasteProfile; }, [tasteProfile]);
 
-  useEffect(() => {
-    isPlayingRef.current = isPlaying;
-  }, [isPlaying]);
+  const syncOfflineState = useCallback(() => {
+    const ids = getOfflineTrackIds();
+    const entries = getOfflineEntries();
+    const stats = getOfflineStats();
+    setOfflineTrackIds(ids);
+    setOfflineEntries(entries);
+    setOfflineStorageBytes(stats.totalBytes);
+    offlineIdsRef.current = ids;
+    offlineEntriesRef.current = entries;
+  }, []);
 
+  // Load initial offline index, taste profile, and online/offline listeners
   useEffect(() => {
-    currentTrackRef.current = currentTrack;
-  }, [currentTrack]);
+    if (typeof window === 'undefined') return;
+    setIsOffline(!navigator.onLine);
+    syncOfflineState();
+    const loadedProfile = loadTasteProfile();
+    setTasteProfile(loadedProfile);
+    tasteProfileRef.current = loadedProfile;
 
-  useEffect(() => {
-    isAutoplayRef.current = isAutoplay;
-  }, [isAutoplay]);
+    const handleOnline = () => setIsOffline(false);
+    const handleOffline = () => setIsOffline(true);
 
-  useEffect(() => {
-    autoplayPoolRef.current = autoplayPool;
-  }, [autoplayPool]);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [syncOfflineState]);
 
-  useEffect(() => {
-    queueRef.current = queue;
-  }, [queue]);
+  const updateProfile = useCallback((updater: (prev: TasteProfile) => TasteProfile) => {
+    setTasteProfile((prev) => {
+      const next = updater(prev);
+      tasteProfileRef.current = next;
+      saveTasteProfile(next);
+      return next;
+    });
+  }, []);
 
-  useEffect(() => {
-    queueIndexRef.current = queueIndex;
-  }, [queueIndex]);
+  const recordLikeSignal = useCallback(
+    (track: Track, isLiked: boolean) => {
+      if (!isLiked) {
+        updateProfile((prev) => ({
+          ...prev,
+          likedTrackIds: prev.likedTrackIds.filter((id) => id !== track.id),
+        }));
+        return;
+      }
+      updateProfile((prev) => recordPlayEvent(prev, track, { liked: true, weight: 0.5 }));
+    },
+    [updateProfile]
+  );
 
-  useEffect(() => {
-    isShuffleRef.current = isShuffle;
-  }, [isShuffle]);
+  const recordPlaylistSignal = useCallback(
+    (track: Track) => {
+      updateProfile((prev) => recordPlayEvent(prev, track, { addedToPlaylist: true, weight: 0.5 }));
+    },
+    [updateProfile]
+  );
+
+  const isTrackCached = useCallback(
+    (trackId: string) => offlineTrackIds.has(trackId),
+    [offlineTrackIds]
+  );
+
+  const saveTrackOffline = useCallback(
+    async (track: Track): Promise<{ ok: boolean; reason?: string }> => {
+      if (!isCacheableTrack(track)) {
+        return {
+          ok: false,
+          reason:
+            track.source === 'youtube'
+              ? 'YouTube streams cannot be downloaded offline in browsers.'
+              : 'Track source cannot be cached offline.',
+        };
+      }
+
+      setDownloadingTrackIds((prev) => {
+        const next = new Set(prev);
+        next.add(track.id);
+        return next;
+      });
+
+      try {
+        const result = await cacheTrackAudio(track);
+        syncOfflineState();
+        return { ok: result.ok, reason: result.reason };
+      } finally {
+        setDownloadingTrackIds((prev) => {
+          const next = new Set(prev);
+          next.delete(track.id);
+          return next;
+        });
+      }
+    },
+    [syncOfflineState]
+  );
+
+  const removeTrackOffline = useCallback(
+    async (trackId: string) => {
+      await removeCachedTrack(trackId);
+      prefetchedAudioIdsRef.current.delete(trackId);
+      syncOfflineState();
+    },
+    [syncOfflineState]
+  );
+
+  const clearOfflineCache = useCallback(async () => {
+    await clearAllOfflineAudio();
+    prefetchedAudioIdsRef.current.clear();
+    syncOfflineState();
+  }, [syncOfflineState]);
+
+  /**
+   * Spotify-like background lookahead: silently downloads the next 2 cacheable tracks
+   * in queue/autoplay so switching or losing internet keeps playback uninterrupted.
+   */
+  const prefetchUpcomingAudio = useCallback(
+    (activeTrack: Track, explicitQueue?: Track[], explicitPool?: Track[]) => {
+      if (typeof window === 'undefined' || !navigator.onLine) return;
+
+      const q = explicitQueue ?? queueRef.current;
+      const pool = explicitPool ?? autoplayPoolRef.current;
+      const activeIdx = q.findIndex((t) => t.id === activeTrack.id);
+
+      const lookahead: Track[] = [];
+      if (isCacheableTrack(activeTrack)) lookahead.push(activeTrack);
+      if (activeIdx !== -1) {
+        for (let i = activeIdx + 1; i < q.length && lookahead.length < 3; i++) {
+          if (isCacheableTrack(q[i])) lookahead.push(q[i]);
+        }
+      }
+      for (let i = 0; i < pool.length && lookahead.length < 3; i++) {
+        if (isCacheableTrack(pool[i]) && !lookahead.some((t) => t.id === pool[i].id)) {
+          lookahead.push(pool[i]);
+        }
+      }
+
+      // Trigger sequential background caching without blocking UI
+      (async () => {
+        for (const candidate of lookahead) {
+          if (offlineIdsRef.current.has(candidate.id)) continue;
+          if (prefetchedAudioIdsRef.current.has(candidate.id)) continue;
+          prefetchedAudioIdsRef.current.add(candidate.id);
+          try {
+            const res = await cacheTrackAudio(candidate);
+            if (res.ok) {
+              syncOfflineState();
+            }
+          } catch {
+            // Silent background failure
+          }
+        }
+      })();
+    },
+    [syncOfflineState]
+  );
 
   const toggleAutoplay = useCallback(() => {
     setIsAutoplay((prev) => !prev);
@@ -195,8 +400,8 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
                   ytPlayerRef.current.playVideo();
                   setIsPlaying(true);
                 } catch (e) {}
-              } else if (currentTrack?.source === 'youtube') {
-                const initId = extractYouTubeId(currentTrack);
+              } else if (currentTrackRef.current?.source === 'youtube') {
+                const initId = extractYouTubeId(currentTrackRef.current);
                 if (initId && typeof ytPlayerRef.current.cueVideoById === 'function') {
                   try {
                     ytPlayerRef.current.cueVideoById(initId);
@@ -205,16 +410,17 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
               }
             },
             onStateChange: (event: any) => {
-              // 1 = playing, 2 = paused, 0 = ended
               if (event.data === 1) {
                 setIsPlaying(true);
-                // Ensure native silent audio anchor keeps Android background lock
                 if (audioRef.current && audioRef.current.paused) {
                   audioRef.current.play().catch(() => {});
                 }
               } else if (event.data === 2) {
-                // If paused due to mobile screen locking or app switching while meant to play, resume
-                if (isPlayingRef.current && typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+                if (
+                  isPlayingRef.current &&
+                  typeof document !== 'undefined' &&
+                  document.visibilityState === 'hidden'
+                ) {
                   try {
                     ytPlayerRef.current.playVideo();
                     return;
@@ -222,6 +428,11 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
                 }
                 setIsPlaying(false);
               } else if (event.data === 0) {
+                if (currentTrackRef.current) {
+                  updateProfile((prev) =>
+                    recordPlayEvent(prev, currentTrackRef.current!, { completed: true })
+                  );
+                }
                 if (repeatModeRef.current === 'one') {
                   try {
                     ytPlayerRef.current.seekTo(0, true);
@@ -234,7 +445,6 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             },
             onError: (event: any) => {
               console.warn('YouTube playback event notice:', event.data);
-              // Video cannot be embedded (error 101 or 150) -> advance to next track
               if (event.data === 101 || event.data === 150) {
                 nextTrackRef.current();
               }
@@ -279,7 +489,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     return () => {
       if (ytPollIntervalRef.current) clearInterval(ytPollIntervalRef.current);
     };
-  }, [volume]);
+  }, [volume, updateProfile]);
 
   // Track YouTube player progress
   useEffect(() => {
@@ -289,18 +499,21 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
           try {
             const curr = ytPlayerRef.current.getCurrentTime() || 0;
             const dur = ytPlayerRef.current.getDuration() || 0;
+            const frac =
+              typeof ytPlayerRef.current.getVideoLoadedFraction === 'function'
+                ? ytPlayerRef.current.getVideoLoadedFraction() || 0
+                : 0;
             setCurrentTime(curr);
+            setBufferedPercent(Math.round(Math.min(100, frac * 100)));
             if (dur > 0 && !isNaN(dur)) {
               setDuration(dur);
             }
           } catch (e) {}
         }
       }, 500);
-    } else {
-      if (ytPollIntervalRef.current) {
-        clearInterval(ytPollIntervalRef.current);
-        ytPollIntervalRef.current = null;
-      }
+    } else if (ytPollIntervalRef.current) {
+      clearInterval(ytPollIntervalRef.current);
+      ytPollIntervalRef.current = null;
     }
 
     return () => {
@@ -358,7 +571,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  // Update audio-reactive energy & frequency bars loop
+  // Audio-reactive visualizer loop
   useEffect(() => {
     if (!isPlaying) {
       setAudioEnergy(0);
@@ -404,48 +617,89 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     };
   }, [isPlaying]);
 
-  // Helper to fetch similar tracks prioritizing primary singer (Approach 2 fallback)
-  const fetchSimilarTracks = useCallback(async (track: Track): Promise<Track[]> => {
+  // Multi-seed smart recommendations fetcher
+  const fetchSimilarTracks = useCallback(async (track: Track | null): Promise<Track[]> => {
+    const profile = tasteProfileRef.current;
+    const offlineIds = offlineIdsRef.current;
+    const offlinePool = offlineEntriesRef.current.map((e) => e.track);
+
+    // Offline fallback: rank cached songs by taste profile
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return rankRecommendations(offlinePool, profile, {
+        seedTrack: track,
+        offlineIds,
+        isOffline: true,
+        limit: 15,
+      });
+    }
+
     try {
-      const singer = extractPrimarySinger(track.artistName);
-      const query =
-        singer && singer.length > 2
-          ? singer
-          : track.albumName &&
-            track.albumName !== 'YouTube Official Stream' &&
-            track.albumName !== 'Audius Release'
-          ? track.albumName
-          : track.title.replace(/\([^)]*\)|\[[^\]]*\]/g, '').trim();
-
-      if (!query) return [];
-
-      const res = await fetch(`/api/music/search?q=${encodeURIComponent(query)}`);
-      if (!res.ok) return [];
+      const queries = buildRecommendationQueries(track, profile);
+      const url = `/api/music/recommendations?queries=${encodeURIComponent(queries.join('|'))}`;
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
       const data = await res.json();
-      const candidates: Track[] = data.tracks || [];
+      const candidates: Track[] = [...(data.tracks || []), ...offlinePool];
 
-      // Avoid repeating tracks already in queue or identical titles to current track
-      const trackNorm = normalizeTrackTitle(track.title);
-      const existingIds = new Set(queueRef.current.map((t) => t.id));
-      existingIds.add(track.id);
+      const recentArtists = profile.recentTracks
+        .slice(0, 4)
+        .map((t) => extractPrimarySinger(t.artistName).toLowerCase().trim())
+        .filter(Boolean);
 
-      const filtered = candidates.filter((t) => {
-        if (existingIds.has(t.id)) return false;
-        const candNorm = normalizeTrackTitle(t.title);
-        return candNorm.length === 0 || candNorm !== trackNorm;
+      const excludeIds = new Set(queueRef.current.map((t) => t.id));
+      const excludeNormTitles = new Set<string>();
+      if (track) {
+        excludeIds.add(track.id);
+        const norm = normalizeTrackTitle(track.title);
+        if (norm) excludeNormTitles.add(norm);
+      }
+
+      return rankRecommendations(candidates, profile, {
+        seedTrack: track,
+        recentArtists,
+        excludeIds,
+        excludeNormTitles,
+        offlineIds,
+        isOffline: false,
+        limit: 16,
       });
-
-      return filtered.slice(0, 14);
     } catch (err) {
-      console.warn('Autoplay fetchSimilarTracks notice:', err);
-      return [];
+      console.warn('Smart recommendations fallback:', err);
+      const fallbackPool = [...offlinePool, ...CURATED_AMBIENT_TRACKS];
+      return rankRecommendations(fallbackPool, profile, {
+        seedTrack: track,
+        offlineIds,
+        isOffline: !navigator.onLine,
+        limit: 12,
+      });
     }
   }, []);
 
-  const isPrefetchingRef = useRef<boolean>(false);
+  const refreshRecommendations = useCallback(
+    async (seed?: Track | null) => {
+      setRecommendationsLoading(true);
+      try {
+        const recs = await fetchSimilarTracks(seed ?? currentTrackRef.current);
+        if (recs.length > 0) {
+          setRecommendedTracks(recs);
+        } else if (CURATED_AMBIENT_TRACKS.length > 0) {
+          setRecommendedTracks(CURATED_AMBIENT_TRACKS);
+        }
+      } finally {
+        setRecommendationsLoading(false);
+      }
+    },
+    [fetchSimilarTracks]
+  );
 
-  // Background prefetch: loads matching singer songs into autoplayPool while current track plays
+  // Load initial personalized recommendations on startup (once profile loads)
+  useEffect(() => {
+    refreshRecommendations(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Background prefetch: loads smart ranked songs into autoplayPool while current track plays
   const prefetchSimilarTracks = useCallback(
     async (track: Track) => {
       if (isPrefetchingRef.current) return;
@@ -464,9 +718,11 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
           });
 
           if (distinctNew.length > 0) {
-            const merged = [...currentPool, ...distinctNew].slice(0, 15);
+            const merged = [...currentPool, ...distinctNew].slice(0, 18);
             autoplayPoolRef.current = merged;
             setAutoplayPoolState(merged);
+            setRecommendedTracks(similar);
+            prefetchUpcomingAudio(track, queueRef.current, merged);
           }
         }
       } catch (e) {
@@ -475,16 +731,29 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         isPrefetchingRef.current = false;
       }
     },
-    [fetchSimilarTracks]
+    [fetchSimilarTracks, prefetchUpcomingAudio]
   );
 
-  // Handle Play Track
+  // Revoke any temporary blob: object URL cleanly before replacing audio src
+  const revokeActiveObjectUrl = () => {
+    if (activeObjectUrlRef.current) {
+      URL.revokeObjectURL(activeObjectUrlRef.current);
+      activeObjectUrlRef.current = null;
+    }
+  };
+
+  // Handle Play Track (with Cache API playback + taste tracking + prefetching)
   const playTrack = useCallback(
     (track: Track, newQueue?: Track[], newAutoplayPool?: Track[]) => {
       setCurrentTrack(track);
+      setBufferedPercent(offlineIdsRef.current.has(track.id) ? 100 : 0);
+      setCurrentTime(0);
 
+      // Update taste profile on play start
+      updateProfile((prev) => recordPlayEvent(prev, track, { weight: 1 }));
+
+      let nextPoolRef = autoplayPoolRef.current;
       if (newAutoplayPool) {
-        // Instant Dedup: remove any versions of the same song from incoming pool
         const trackNorm = normalizeTrackTitle(track.title);
         const cleanedPool = newAutoplayPool.filter((t) => {
           if (t.id === track.id) return false;
@@ -494,13 +763,12 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
 
         autoplayPoolRef.current = cleanedPool;
         setAutoplayPoolState(cleanedPool);
+        nextPoolRef = cleanedPool;
 
-        // If pool has fewer than 2 distinct songs, prefetch singer songs in background right now (0ms latency later!)
-        if (isAutoplayRef.current && cleanedPool.length < 2) {
+        if (isAutoplayRef.current && cleanedPool.length < 3) {
           prefetchSimilarTracks(track);
         }
-      } else if (isAutoplayRef.current && autoplayPoolRef.current.length < 2) {
-        // Standalone song played: prefetch singer songs in background immediately
+      } else if (isAutoplayRef.current && autoplayPoolRef.current.length < 3) {
         prefetchSimilarTracks(track);
       }
 
@@ -520,90 +788,132 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         });
       }
 
-    const isYouTubeTrack = track.source === 'youtube' || !!extractYouTubeId(track);
+      const isYouTubeTrack = track.source === 'youtube' || !!extractYouTubeId(track);
 
-    if (isYouTubeTrack) {
-      // Start silent native audio anchor to keep Android / iOS MediaSession and background process active
-      if (audioRef.current) {
-        if (audioRef.current.src !== SILENT_AUDIO_URI) {
-          audioRef.current.src = SILENT_AUDIO_URI;
-        }
-        audioRef.current.loop = true;
-        audioRef.current.play().catch(() => {});
-      }
-
-      const ytId = extractYouTubeId(track);
-      if (ytId) {
-        if (isYtReadyRef.current && ytPlayerRef.current && typeof ytPlayerRef.current.loadVideoById === 'function') {
-          try {
-            ytPlayerRef.current.loadVideoById(ytId);
-            ytPlayerRef.current.playVideo();
-            setIsPlaying(true);
-          } catch (e) {
-            console.warn('YT play notice:', e);
+      if (isYouTubeTrack) {
+        revokeActiveObjectUrl();
+        if (audioRef.current) {
+          if (audioRef.current.src !== SILENT_AUDIO_URI) {
+            audioRef.current.src = SILENT_AUDIO_URI;
           }
-        } else {
-          pendingYtVideoIdRef.current = ytId;
-          setIsPlaying(true);
+          audioRef.current.loop = true;
+          audioRef.current.play().catch(() => {});
         }
+
+        const ytId = extractYouTubeId(track);
+        if (ytId) {
+          if (
+            isYtReadyRef.current &&
+            ytPlayerRef.current &&
+            typeof ytPlayerRef.current.loadVideoById === 'function'
+          ) {
+            try {
+              ytPlayerRef.current.loadVideoById(ytId);
+              ytPlayerRef.current.playVideo();
+              setIsPlaying(true);
+            } catch (e) {
+              console.warn('YT play notice:', e);
+            }
+          } else {
+            pendingYtVideoIdRef.current = ytId;
+            setIsPlaying(true);
+          }
+        }
+        prefetchUpcomingAudio(track, newQueue, nextPoolRef);
+        return;
       }
-      return;
-    }
 
-    // Native audio stream (Audius / Jamendo / Local / Custom)
-    if (ytPlayerRef.current && typeof ytPlayerRef.current.pauseVideo === 'function') {
-      try {
-        ytPlayerRef.current.pauseVideo();
-      } catch (e) {}
-    }
-
-    if (audioRef.current) {
-      initAudioContext();
-      if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
-        audioContextRef.current.resume();
+      // Direct audio stream (Saavn / Audius / Jamendo / Local / Custom)
+      if (ytPlayerRef.current && typeof ytPlayerRef.current.pauseVideo === 'function') {
+        try {
+          ytPlayerRef.current.pauseVideo();
+        } catch (e) {}
       }
-      audioRef.current.src = track.audioUrl;
-      audioRef.current.play().then(() => {
-        setIsPlaying(true);
-      }).catch((e) => {
-        console.warn('Playback notice:', e);
-        setIsPlaying(false);
-      });
-    }
-  }, [initAudioContext]);
 
-  const playCustomStream = useCallback((url: string, title?: string, artist?: string) => {
-    const customTrack: Track = {
-      id: `custom-${Date.now()}`,
-      title: title || 'Custom Web Stream',
-      artistName: artist || 'Web Audio Source',
-      albumName: 'Live Web Stream',
-      duration: 0,
-      audioUrl: url,
-      coverUrl: 'https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?auto=format&fit=crop&w=400&q=80',
-      source: 'custom',
-    };
-    playTrack(customTrack);
-  }, [playTrack]);
+      if (audioRef.current) {
+        initAudioContext();
+        if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
+          audioContextRef.current.resume();
+        }
+        audioRef.current.loop = false;
 
-  const playLocalFile = useCallback((file: File) => {
-    const objectUrl = URL.createObjectURL(file);
-    const fileName = file.name.replace(/\.[^/.]+$/, '');
-    const localTrack: Track = {
-      id: `local-${Date.now()}`,
-      title: fileName,
-      artistName: 'Local Audio File',
-      albumName: 'User Library',
-      duration: 0,
-      audioUrl: objectUrl,
-      coverUrl: 'https://images.unsplash.com/photo-1470225620780-dba8ba36b745?auto=format&fit=crop&w=400&q=80',
-      source: 'local',
-    };
-    playTrack(localTrack);
-  }, [playTrack]);
+        // Check offline Cache API first for instant zero-network playback
+        (async () => {
+          const cachedUrl = await getCachedAudioObjectUrl(track);
+          if (currentTrackRef.current?.id !== track.id) {
+            if (cachedUrl) URL.revokeObjectURL(cachedUrl);
+            return;
+          }
+
+          revokeActiveObjectUrl();
+          if (cachedUrl) {
+            activeObjectUrlRef.current = cachedUrl;
+            setBufferedPercent(100);
+            if (audioRef.current) audioRef.current.src = cachedUrl;
+          } else if (audioRef.current) {
+            audioRef.current.src = track.audioUrl;
+          }
+
+          audioRef.current
+            ?.play()
+            .then(() => {
+              setIsPlaying(true);
+            })
+            .catch((e) => {
+              console.warn('Playback notice:', e);
+              setIsPlaying(false);
+            });
+        })();
+      }
+
+      // Trigger silent background caching for current + next 2 queue/autoplay songs
+      prefetchUpcomingAudio(track, newQueue, nextPoolRef);
+    },
+    [initAudioContext, prefetchSimilarTracks, prefetchUpcomingAudio, updateProfile]
+  );
+
+  const playCustomStream = useCallback(
+    (url: string, title?: string, artist?: string) => {
+      const customTrack: Track = {
+        id: `custom-${Date.now()}`,
+        title: title || 'Custom Web Stream',
+        artistName: artist || 'Web Audio Source',
+        albumName: 'Live Web Stream',
+        duration: 0,
+        audioUrl: url,
+        coverUrl:
+          'https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?auto=format&fit=crop&w=400&q=80',
+        source: 'custom',
+      };
+      playTrack(customTrack);
+    },
+    [playTrack]
+  );
+
+  const playLocalFile = useCallback(
+    (file: File) => {
+      const objectUrl = URL.createObjectURL(file);
+      const fileName = file.name.replace(/\.[^/.]+$/, '');
+      const localTrack: Track = {
+        id: `local-${Date.now()}`,
+        title: fileName,
+        artistName: 'Local Audio File',
+        albumName: 'Device Library',
+        duration: 0,
+        audioUrl: objectUrl,
+        coverUrl:
+          'https://images.unsplash.com/photo-1470225620780-dba8ba36b745?auto=format&fit=crop&w=400&q=80',
+        source: 'local',
+      };
+      playTrack(localTrack);
+    },
+    [playTrack]
+  );
 
   const togglePlay = useCallback(() => {
-    const isYt = currentTrack?.source === 'youtube' || (currentTrack ? !!extractYouTubeId(currentTrack) : false);
+    const isYt =
+      currentTrack?.source === 'youtube' ||
+      (currentTrack ? !!extractYouTubeId(currentTrack) : false);
 
     if (isYt) {
       if (isPlaying) {
@@ -627,7 +937,10 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         }
         if (ytPlayerRef.current && typeof ytPlayerRef.current.playVideo === 'function') {
           try {
-            const currentUrl = typeof ytPlayerRef.current.getVideoUrl === 'function' ? ytPlayerRef.current.getVideoUrl() : '';
+            const currentUrl =
+              typeof ytPlayerRef.current.getVideoUrl === 'function'
+                ? ytPlayerRef.current.getVideoUrl()
+                : '';
             if (ytId && (!currentUrl || !currentUrl.includes(ytId))) {
               ytPlayerRef.current.loadVideoById(ytId);
             }
@@ -657,145 +970,172 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       if (!audioRef.current.src && currentTrack && currentTrack.source !== 'youtube') {
         audioRef.current.src = currentTrack.audioUrl;
       }
-      audioRef.current.play().then(() => {
-        setIsPlaying(true);
-      }).catch((err) => {
-        console.warn('Audio play error:', err);
-      });
+      audioRef.current
+        .play()
+        .then(() => setIsPlaying(true))
+        .catch((err) => console.warn('Audio play error:', err));
     }
   }, [isPlaying, currentTrack, initAudioContext]);
 
-  const seek = useCallback((seconds: number) => {
-    if (currentTrack?.source === 'youtube') {
-      if (ytPlayerRef.current && typeof ytPlayerRef.current.seekTo === 'function') {
+  const seek = useCallback(
+    (seconds: number) => {
+      if (currentTrack?.source === 'youtube') {
+        if (ytPlayerRef.current && typeof ytPlayerRef.current.seekTo === 'function') {
+          try {
+            ytPlayerRef.current.seekTo(seconds, true);
+            setCurrentTime(seconds);
+          } catch (e) {}
+        }
+      } else if (audioRef.current) {
+        audioRef.current.currentTime = seconds;
+        setCurrentTime(seconds);
+      }
+    },
+    [currentTrack]
+  );
+
+  const setVolume = useCallback(
+    (val: number) => {
+      const clamped = Math.max(0, Math.min(1, val));
+      setVolumeState(clamped);
+      if (ytPlayerRef.current && typeof ytPlayerRef.current.setVolume === 'function') {
         try {
-          ytPlayerRef.current.seekTo(seconds, true);
-          setCurrentTime(seconds);
+          ytPlayerRef.current.setVolume(clamped * 100);
         } catch (e) {}
       }
-    } else if (audioRef.current) {
-      audioRef.current.currentTime = seconds;
-      setCurrentTime(seconds);
-    }
-  }, [currentTrack]);
-
-  const setVolume = useCallback((val: number) => {
-    const clamped = Math.max(0, Math.min(1, val));
-    setVolumeState(clamped);
-    if (ytPlayerRef.current && typeof ytPlayerRef.current.setVolume === 'function') {
-      try {
-        ytPlayerRef.current.setVolume(clamped * 100);
-      } catch (e) {}
-    }
-    if (audioRef.current) {
-      audioRef.current.volume = clamped;
-    }
-    if (clamped > 0 && isMuted) {
-      setIsMuted(false);
-    }
-  }, [isMuted]);
+      if (audioRef.current) {
+        audioRef.current.volume = clamped;
+      }
+      if (clamped > 0 && isMuted) {
+        setIsMuted(false);
+      }
+    },
+    [isMuted]
+  );
 
   const toggleMute = useCallback(() => {
     if (isMuted) {
       if (ytPlayerRef.current && typeof ytPlayerRef.current.unMute === 'function') {
-        try {
-          ytPlayerRef.current.unMute();
-        } catch (e) {}
+        try { ytPlayerRef.current.unMute(); } catch (e) {}
       }
-      if (audioRef.current) {
-        audioRef.current.volume = volume;
-      }
+      if (audioRef.current) audioRef.current.volume = volume;
       setIsMuted(false);
     } else {
       if (ytPlayerRef.current && typeof ytPlayerRef.current.mute === 'function') {
-        try {
-          ytPlayerRef.current.mute();
-        } catch (e) {}
+        try { ytPlayerRef.current.mute(); } catch (e) {}
       }
-      if (audioRef.current) {
-        audioRef.current.volume = 0;
-      }
+      if (audioRef.current) audioRef.current.volume = 0;
       setIsMuted(true);
     }
   }, [isMuted, volume]);
 
-  const nextTrack = useCallback(async () => {
-    const currentQ = queueRef.current;
-    if (currentQ.length === 0) return;
-    let nextIdx = queueIndexRef.current + 1;
+  const nextTrack = useCallback(
+    async (isManualSkip = false) => {
+      // Record skip signal if user manually jumped away early
+      const cur = currentTrackRef.current;
+      if (isManualSkip && cur && durationRef.current > 0) {
+        const ratio = currentTimeRef.current / durationRef.current;
+        updateProfile((prev) => recordSkipEvent(prev, cur, ratio));
+      }
 
-    if (isShuffleRef.current) {
-      nextIdx = Math.floor(Math.random() * currentQ.length);
-    } else if (nextIdx >= currentQ.length) {
-      if (repeatModeRef.current === 'all') {
-        nextIdx = 0;
-      } else if (isAutoplayRef.current) {
-        // --- AUTOPLAY WATERFALL (Approach 1 -> Approach 2) ---
-        // Step 1: Approach 1 - Search Context Pool (Skip duplicate versions of current title)
-        const pool = autoplayPoolRef.current;
-        const currentTitleNorm = normalizeTrackTitle(currentTrackRef.current?.title || '');
+      const currentQ = queueRef.current;
+      const offlineIds = offlineIdsRef.current;
+      const currentlyOffline = typeof navigator !== 'undefined' && !navigator.onLine;
 
-        let chosenIdx = -1;
-        for (let i = 0; i < pool.length; i++) {
-          const candNorm = normalizeTrackTitle(pool[i].title);
-          if (!candNorm || candNorm !== currentTitleNorm) {
-            chosenIdx = i;
-            break;
-          }
-        }
-
-        if (chosenIdx !== -1) {
-          const nextT = pool[chosenIdx];
-          const remaining = pool.slice(chosenIdx + 1);
-          autoplayPoolRef.current = remaining;
-          setAutoplayPoolState(remaining);
-
-          setQueue((prev) => [...prev, nextT]);
-          setQueueIndex((prev) => prev + 1);
-          playTrack(nextT);
-
-          // If remaining pool has fewer than 2 songs, top it up in background right now
-          if (remaining.length < 2) {
-            prefetchSimilarTracks(nextT);
-          }
-          return;
-        }
-
-        // Step 2: Approach 2 - Similar Tracks by Singer Fallback
-        const current = currentTrackRef.current;
-        if (current) {
-          const similar = await fetchSimilarTracks(current);
-          if (similar.length > 0) {
-            const [firstT, ...restT] = similar;
-            autoplayPoolRef.current = restT;
-            setAutoplayPoolState(restT);
-
-            setQueue((prev) => [...prev, firstT]);
-            setQueueIndex((prev) => prev + 1);
-            playTrack(firstT);
+      if (currentlyOffline && currentQ.length > 0) {
+        // When offline, advance to the next cached track in queue (or offline library)
+        for (let offset = 1; offset <= currentQ.length; offset++) {
+          const idx = (queueIndexRef.current + offset) % currentQ.length;
+          const cand = currentQ[idx];
+          if (cand && offlineIds.has(cand.id) && cand.id !== cur?.id) {
+            setQueueIndex(idx);
+            playTrack(cand);
             return;
           }
         }
-
-        // Both steps exhausted, stop playback
-        setIsPlaying(false);
-        return;
-      } else {
-        setIsPlaying(false);
-        return;
+        const cachedFallback = offlineEntriesRef.current
+          .map((e) => e.track)
+          .find((t) => t.id !== cur?.id);
+        if (cachedFallback) {
+          playTrack(cachedFallback);
+          return;
+        }
       }
-    }
 
-    const nextT = currentQ[nextIdx];
-    if (nextT) {
-      setQueueIndex(nextIdx);
-      playTrack(nextT);
-    }
-  }, [playTrack, fetchSimilarTracks, prefetchSimilarTracks]);
+      if (currentQ.length === 0) return;
+      let nextIdx = queueIndexRef.current + 1;
 
-  // Keep nextTrackRef current for YouTube player callbacks
+      if (isShuffleRef.current) {
+        nextIdx = Math.floor(Math.random() * currentQ.length);
+      } else if (nextIdx >= currentQ.length) {
+        if (repeatModeRef.current === 'all') {
+          nextIdx = 0;
+        } else if (isAutoplayRef.current) {
+          // Step 1: Pick highest-ranked unplayed song from smart autoplay pool
+          const pool = autoplayPoolRef.current;
+          const currentTitleNorm = normalizeTrackTitle(cur?.title || '');
+
+          let chosenIdx = -1;
+          for (let i = 0; i < pool.length; i++) {
+            const candNorm = normalizeTrackTitle(pool[i].title);
+            if (!candNorm || candNorm !== currentTitleNorm) {
+              chosenIdx = i;
+              break;
+            }
+          }
+
+          if (chosenIdx !== -1) {
+            const nextT = pool[chosenIdx];
+            const remaining = pool.slice(chosenIdx + 1);
+            autoplayPoolRef.current = remaining;
+            setAutoplayPoolState(remaining);
+
+            setQueue((prev) => [...prev, nextT]);
+            setQueueIndex((prev) => prev + 1);
+            playTrack(nextT);
+
+            if (remaining.length < 3) {
+              prefetchSimilarTracks(nextT);
+            }
+            return;
+          }
+
+          // Step 2: Multi-seed recommendation API fallback
+          if (cur) {
+            const similar = await fetchSimilarTracks(cur);
+            if (similar.length > 0) {
+              const [firstT, ...restT] = similar;
+              autoplayPoolRef.current = restT;
+              setAutoplayPoolState(restT);
+
+              setQueue((prev) => [...prev, firstT]);
+              setQueueIndex((prev) => prev + 1);
+              playTrack(firstT);
+              return;
+            }
+          }
+
+          setIsPlaying(false);
+          return;
+        } else {
+          setIsPlaying(false);
+          return;
+        }
+      }
+
+      const nextT = currentQ[nextIdx];
+      if (nextT) {
+        setQueueIndex(nextIdx);
+        playTrack(nextT);
+      }
+    },
+    [playTrack, fetchSimilarTracks, prefetchSimilarTracks, updateProfile]
+  );
+
   useEffect(() => {
-    nextTrackRef.current = nextTrack;
+    nextTrackRef.current = () => {
+      nextTrack(false);
+    };
   }, [nextTrack]);
 
   const prevTrack = useCallback(() => {
@@ -829,9 +1169,18 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     setIsShuffle((prev) => !prev);
   }, []);
 
-  const addToQueue = useCallback((track: Track) => {
-    setQueue((prev) => [...prev, track]);
-  }, []);
+  const addToQueue = useCallback(
+    (track: Track) => {
+      setQueue((prev) => {
+        const updated = [...prev, track];
+        if (currentTrackRef.current) {
+          prefetchUpcomingAudio(currentTrackRef.current, updated, autoplayPoolRef.current);
+        }
+        return updated;
+      });
+    },
+    [prefetchUpcomingAudio]
+  );
 
   const removeFromQueue = useCallback((index: number) => {
     setQueue((prev) => prev.filter((_, i) => i !== index));
@@ -846,6 +1195,13 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       setQueueIndex(-1);
     }
   }, [currentTrack]);
+
+  // Cleanup any blob URL on unmount
+  useEffect(() => {
+    return () => {
+      revokeActiveObjectUrl();
+    };
+  }, []);
 
   // Global Keyboard Shortcuts
   useEffect(() => {
@@ -887,20 +1243,17 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [togglePlay, seek, currentTime, setVolume, volume, toggleMute]);
 
-  // -------------------------------------------------------------
-  // ANDROID BACKGROUND AUDIO & MEDIA SESSION API INTEGRATION
-  // -------------------------------------------------------------
+  // Media Session API for lock-screen & headphone controls
   useEffect(() => {
     if (typeof window === 'undefined' || !('mediaSession' in navigator) || !currentTrack) {
       return;
     }
 
     try {
-      // 1. Sync Native Lock-Screen & Notification Player Metadata
       navigator.mediaSession.metadata = new MediaMetadata({
         title: currentTrack.title,
         artist: currentTrack.artistName,
-        album: currentTrack.albumName || 'Calm Music - Ambient Soundscapes',
+        album: currentTrack.albumName || 'Calm Music',
         artwork: [
           { src: currentTrack.coverUrl, sizes: '96x96', type: 'image/jpeg' },
           { src: currentTrack.coverUrl, sizes: '128x128', type: 'image/jpeg' },
@@ -911,37 +1264,20 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         ],
       });
 
-      // 2. Sync Native Playback State
       navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused';
-
-      // 3. Register Native Hardware Buttons & Notification Controls
-      navigator.mediaSession.setActionHandler('play', () => {
-        togglePlay();
-      });
-
-      navigator.mediaSession.setActionHandler('pause', () => {
-        togglePlay();
-      });
-
-      navigator.mediaSession.setActionHandler('previoustrack', () => {
-        prevTrack();
-      });
-
-      navigator.mediaSession.setActionHandler('nexttrack', () => {
-        nextTrack();
-      });
-
+      navigator.mediaSession.setActionHandler('play', () => togglePlay());
+      navigator.mediaSession.setActionHandler('pause', () => togglePlay());
+      navigator.mediaSession.setActionHandler('previoustrack', () => prevTrack());
+      navigator.mediaSession.setActionHandler('nexttrack', () => nextTrack(true));
       navigator.mediaSession.setActionHandler('seekto', (details) => {
         if (details.seekTime !== undefined && details.seekTime !== null) {
           seek(details.seekTime);
         }
       });
-
       navigator.mediaSession.setActionHandler('seekbackward', (details) => {
         const skipTime = details.seekOffset || 10;
         seek(Math.max(0, (audioRef.current?.currentTime || 0) - skipTime));
       });
-
       navigator.mediaSession.setActionHandler('seekforward', (details) => {
         const skipTime = details.seekOffset || 10;
         seek(Math.min(duration, (audioRef.current?.currentTime || 0) + skipTime));
@@ -951,9 +1287,13 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     }
   }, [currentTrack, isPlaying, duration, togglePlay, prevTrack, nextTrack, seek]);
 
-  // Sync position state with lock-screen scrubber
   useEffect(() => {
-    if (typeof window === 'undefined' || !('mediaSession' in navigator) || !duration || isNaN(duration)) {
+    if (
+      typeof window === 'undefined' ||
+      !('mediaSession' in navigator) ||
+      !duration ||
+      isNaN(duration)
+    ) {
       return;
     }
     try {
@@ -984,6 +1324,22 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         autoplayPool,
         audioEnergy,
         frequencyData,
+        bufferedPercent,
+        isOffline,
+        offlineTrackIds,
+        offlineEntries,
+        offlineStorageBytes,
+        downloadingTrackIds,
+        isTrackCached,
+        saveTrackOffline,
+        removeTrackOffline,
+        clearOfflineCache,
+        recentTracks: tasteProfile.recentTracks,
+        recommendedTracks,
+        recommendationsLoading,
+        refreshRecommendations,
+        recordLikeSignal,
+        recordPlaylistSignal,
         playTrack,
         playCustomStream,
         playLocalFile,
@@ -995,42 +1351,57 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         toggleShuffle,
         toggleAutoplay,
         setAutoplayPool,
-        nextTrack,
+        nextTrack: () => nextTrack(true),
         prevTrack,
         addToQueue,
         removeFromQueue,
         clearQueue,
       }}
     >
-      {/* Persistent HTML5 Audio for pure high-quality streaming */}
+      {/* Persistent HTML5 Audio with preload="auto" for Spotify-like ahead buffering */}
       <audio
         ref={audioRef}
         crossOrigin="anonymous"
-        preload="metadata"
+        preload="auto"
         onTimeUpdate={() => {
           if (audioRef.current && currentTrack?.source !== 'youtube') {
             setCurrentTime(audioRef.current.currentTime);
           }
         }}
+        onProgress={() => {
+          const el = audioRef.current;
+          if (!el || currentTrack?.source === 'youtube' || !el.duration || isNaN(el.duration)) return;
+          if (el.buffered.length > 0) {
+            const bufferedEnd = el.buffered.end(el.buffered.length - 1);
+            setBufferedPercent(Math.round(Math.min(100, (bufferedEnd / el.duration) * 100)));
+          }
+        }}
         onDurationChange={() => {
-          if (audioRef.current && currentTrack?.source !== 'youtube' && !isNaN(audioRef.current.duration)) {
+          if (
+            audioRef.current &&
+            currentTrack?.source !== 'youtube' &&
+            !isNaN(audioRef.current.duration)
+          ) {
             setDuration(audioRef.current.duration);
           }
         }}
         onEnded={() => {
           if (currentTrack?.source === 'youtube') return;
+          if (currentTrack) {
+            updateProfile((prev) => recordPlayEvent(prev, currentTrack, { completed: true }));
+          }
           if (repeatMode === 'one') {
             if (audioRef.current) {
               audioRef.current.currentTime = 0;
-              audioRef.current.play();
+              audioRef.current.play().catch(() => {});
             }
           } else {
-            nextTrack();
+            nextTrack(false);
           }
         }}
       />
 
-      {/* Active YouTube IFrame Player (kept in DOM viewport with minimal footprint to prevent OS background culling) */}
+      {/* Active YouTube IFrame Player (minimal footprint to prevent OS background culling) */}
       <div
         style={{
           position: 'fixed',

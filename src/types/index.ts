@@ -28,6 +28,7 @@ export interface Track {
   source: 'jamendo' | 'audius' | 'youtube' | 'custom' | 'local' | 'saavn';
   youtubeId?: string;
   waveform?: number[];
+  reason?: string; // Optional recommendation rationale
 }
 
 export type RepeatMode = 'off' | 'all' | 'one';
@@ -36,4 +37,29 @@ export interface SearchResult {
   tracks: Track[];
   source: 'jamendo' | 'audius' | 'youtube' | 'curated';
   total: number;
+}
+
+export interface OfflineEntry {
+  track: Track;
+  bytes: number;
+  cachedAt: number;
+  lastAccessedAt: number;
+}
+
+export interface OfflineStats {
+  count: number;
+  totalBytes: number;
+  maxTracks: number;
+  maxBytes: number;
+}
+
+export interface TasteProfile {
+  artistScores: Record<string, number>;
+  keywordScores: Record<string, number>;
+  recentTrackIds: string[];
+  recentNormTitles: string[];
+  recentTracks: Track[];
+  skippedTrackCounts: Record<string, number>;
+  likedTrackIds: string[];
+  totalPlays: number;
 }

@@ -73,8 +73,8 @@ export default function LoginPage() {
   };
 
   return (
-    <div className="pt-32 pb-36 px-4 max-w-md mx-auto">
-      <div className="glass-panel rounded-3xl p-6 sm:p-8 border border-white/10 shadow-2xl relative overflow-hidden">
+    <div className="pt-6 lg:pt-10 pb-28 px-4 max-w-md mx-auto">
+      <div className="rounded-2xl p-6 sm:p-7 border border-white/[0.08] bg-[#14161b] shadow-2xl relative overflow-hidden">
         
         {/* Ambient Top Glow */}
         <div
@@ -143,16 +143,19 @@ export default function LoginPage() {
         <form onSubmit={handleSubmit} className="space-y-4">
           {isRegister && (
             <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1.5">Your Name</label>
+              <label htmlFor="auth-name" className="block text-xs font-medium text-slate-300 mb-1.5">Your Name</label>
               <div className="relative">
                 <UserIcon className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
                 <input
+                  id="auth-name"
+                  name="name"
                   type="text"
+                  autoComplete="name"
                   required
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   placeholder="e.g. Maya Lin"
-                  className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-black/30 border border-white/10 text-white placeholder-slate-500 text-xs focus:outline-none focus:ring-1 focus:ring-indigo-400/50 transition-all"
+                  className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-black/30 border border-white/10 text-white placeholder-slate-500 text-xs focus:outline-none focus:ring-1 focus:ring-[#52b788]/60 transition-all"
                 />
               </div>
             </div>
@@ -160,37 +163,43 @@ export default function LoginPage() {
 
           <div>
             <div className="flex items-center justify-between mb-1.5">
-              <label className="block text-xs font-medium text-slate-300">Email Address</label>
+              <label htmlFor="auth-email" className="block text-xs font-medium text-slate-300">Email Address</label>
               <span className="text-[10px] text-emerald-400 font-mono font-medium">Organizational email is preferred</span>
             </div>
             <div className="relative">
               <Mail className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
               <input
+                id="auth-email"
+                name="email"
                 type="email"
+                autoComplete="email"
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="e.g. 2022ugcs001@nitjsr.ac.in (or your email)"
-                className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-black/30 border border-white/10 text-white placeholder-slate-500 text-xs focus:outline-none focus:ring-1 focus:ring-emerald-400/50 transition-all"
+                className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-black/30 border border-white/10 text-white placeholder-slate-500 text-xs focus:outline-none focus:ring-1 focus:ring-[#52b788]/60 transition-all"
               />
             </div>
-            <p className="text-[10px] text-indigo-300/80 mt-1.5 leading-relaxed">
-              💡 Organizational email is preferred (like <strong>@nitjsr.ac.in</strong>) to access campus jamming rooms & group listening.
+            <p className="text-[10px] text-[#9ca3af] mt-1.5 leading-relaxed">
+              Organizational email is preferred (like <strong className="text-[#d1d5db]">@nitjsr.ac.in</strong>) to access campus jamming rooms & group listening.
             </p>
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1.5">Password</label>
+            <label htmlFor="auth-password" className="block text-xs font-medium text-slate-300 mb-1.5">Password</label>
             <div className="relative">
               <Lock className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
               <input
+                id="auth-password"
+                name="password"
                 type="password"
+                autoComplete={isRegister ? 'new-password' : 'current-password'}
                 required
                 minLength={6}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="••••••••"
-                className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-black/30 border border-white/10 text-white placeholder-slate-500 text-xs focus:outline-none focus:ring-1 transition-all"
+                className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-black/30 border border-white/10 text-white placeholder-slate-500 text-xs focus:outline-none focus:ring-1 focus:ring-[#52b788]/60 transition-all"
               />
             </div>
           </div>
@@ -198,11 +207,7 @@ export default function LoginPage() {
           <button
             type="submit"
             disabled={loading}
-            className="w-full mt-2 py-3 rounded-xl font-medium text-white text-xs shadow-lg flex items-center justify-center gap-2 transition-transform duration-200 hover:scale-[1.01] active:scale-[0.99] disabled:opacity-50"
-            style={{
-              backgroundColor: config.accentColor,
-              boxShadow: `0 8px 20px -4px ${config.accentColor}50`,
-            }}
+            className="w-full mt-2 py-3 rounded-full font-semibold text-[#08120c] text-xs bg-[#52b788] hover:bg-[#64c898] flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
           >
             {loading ? (
               <Loader2 className="w-4 h-4 animate-spin" />

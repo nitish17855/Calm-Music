@@ -20,6 +20,9 @@ export const metadata: Metadata = {
     statusBarStyle: 'black-translucent',
     title: 'Calm Music',
   },
+  other: {
+    'mobile-web-app-capable': 'yes',
+  },
 };
 
 export const viewport: Viewport = {
@@ -28,7 +31,7 @@ export const viewport: Viewport = {
   maximumScale: 1,
   userScalable: false,
   viewportFit: 'cover',
-  themeColor: '#070e17',
+  themeColor: '#0a0b0e',
 };
 
 export default function RootLayout({
@@ -38,7 +41,7 @@ export default function RootLayout({
 }) {
   return (
     <html lang="en" className="dark">
-      <body className="min-h-screen bg-[#070e17] text-slate-100 antialiased selection:bg-rose-500/30 selection:text-rose-200">
+      <body className="min-h-screen bg-[#0a0b0e] text-slate-100 antialiased selection:bg-[#52b788]/30 selection:text-[#d8f3e5]">
         <AuthProvider>
           <MoodProvider>
             <PlayerProvider>

@@ -3,10 +3,10 @@
 import React, { useState, useEffect } from 'react';
 import { useSession, signOut } from 'next-auth/react';
 import { usePlayer } from '@/context/PlayerContext';
-import { useMood } from '@/context/MoodContext';
 import { usePlaylist } from '@/context/PlaylistContext';
 import { Track } from '@/types';
 import { formatTime } from '@/lib/utils';
+import { formatBytes, MAX_OFFLINE_BYTES, MAX_OFFLINE_TRACKS } from '@/lib/offlineCache';
 import Image from 'next/image';
 import Link from 'next/link';
 import {
@@ -17,17 +17,28 @@ import {
   Pause,
   Trash2,
   FolderHeart,
-  Sparkles,
   ChevronDown,
   ChevronUp,
   X,
   Search,
+  Download,
+  HardDrive,
+  CheckCircle2,
 } from 'lucide-react';
+
+type LibraryTab = 'playlists' | 'likes' | 'offline';
 
 export default function LibraryPage() {
   const { data: session, status } = useSession();
-  const { currentTrack, isPlaying, playTrack } = usePlayer();
-  const { config } = useMood();
+  const {
+    currentTrack,
+    isPlaying,
+    playTrack,
+    offlineEntries,
+    offlineStorageBytes,
+    removeTrackOffline,
+    clearOfflineCache,
+  } = usePlayer();
   const {
     playlists,
     createPlaylist,
@@ -36,30 +47,25 @@ export default function LibraryPage() {
     removeTrackFromPlaylist,
   } = usePlaylist();
 
-  const [activeTab, setActiveTab] = useState<'playlists' | 'likes'>('playlists');
+  const [activeTab, setActiveTab] = useState<LibraryTab>('playlists');
   const [likedTracks, setLikedTracks] = useState<Track[]>([]);
   const [expandedPlaylistId, setExpandedPlaylistId] = useState<string | null>(null);
 
-  // New playlist modal state
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [newPlaylistName, setNewPlaylistName] = useState('');
   const [newPlaylistDesc, setNewPlaylistDesc] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  // Check URL query param for default tab
   useEffect(() => {
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
       const tabParam = params.get('tab');
-      if (tabParam === 'likes') {
-        setActiveTab('likes');
-      } else if (tabParam === 'playlists') {
-        setActiveTab('playlists');
-      }
+      if (tabParam === 'likes') setActiveTab('likes');
+      else if (tabParam === 'offline') setActiveTab('offline');
+      else if (tabParam === 'playlists') setActiveTab('playlists');
     }
   }, []);
 
-  // Fetch server likes if authenticated
   useEffect(() => {
     if (status === 'authenticated') {
       fetchLikes();
@@ -92,7 +98,6 @@ export default function LibraryPage() {
   const handleCreatePlaylist = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newPlaylistName.trim()) return;
-
     setIsSubmitting(true);
     try {
       const created = createPlaylist(newPlaylistName.trim(), newPlaylistDesc.trim());
@@ -100,352 +105,411 @@ export default function LibraryPage() {
       setNewPlaylistDesc('');
       setIsModalOpen(false);
       setExpandedPlaylistId(created.id);
-    } catch (err) {
-      console.error('Failed to create playlist:', err);
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const playEntireCollection = (tracksToPlay: Track[]) => {
-    if (tracksToPlay.length > 0) {
-      playTrack(tracksToPlay[0], tracksToPlay);
-    }
-  };
+  const storagePercent = Math.min(100, Math.round((offlineStorageBytes / MAX_OFFLINE_BYTES) * 100));
+  const offlineTracks = offlineEntries.map((e) => e.track);
 
   return (
-    <div className="pt-28 pb-36 px-4 md:px-8 max-w-7xl mx-auto">
-      
+    <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 lg:pt-8 pb-10 space-y-6">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-8">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h1 className="text-3xl sm:text-4xl font-extrabold text-white tracking-tight">
-            Your Sanctuary Library
+          <h1 className="text-2xl sm:text-3xl font-bold text-white tracking-tight">
+            Your Library
           </h1>
-          <p className="text-sm text-slate-400 mt-1">
-            Build custom playlists and save beloved soundscapes for uninterrupted focus and sleep.
+          <p className="text-xs sm:text-sm text-[#9ca3af] mt-1">
+            Playlists, liked songs, and tracks saved for offline listening.
           </p>
         </div>
 
-        {/* Create Playlist Action - Available to everyone! */}
         <button
           onClick={() => setIsModalOpen(true)}
-          className="inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl text-xs font-semibold text-white shadow transition-all hover:scale-[1.02] active:scale-[0.98]"
-          style={{
-            backgroundColor: config.accentColor,
-            boxShadow: `0 8px 20px -4px ${config.accentColor}50`,
-          }}
+          className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-full text-xs font-semibold bg-[#52b788] hover:bg-[#64c898] text-[#08120c] transition-colors"
         >
           <Plus className="w-4 h-4" />
-          <span>Create Playlist</span>
+          <span>New Playlist</span>
         </button>
       </div>
 
-      {/* Authenticated User Status Card */}
-      {status === 'authenticated' && session?.user && (
-        <div className="p-4 rounded-2xl glass-panel border border-emerald-500/20 mb-6 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-300 bg-emerald-500/5">
+      {/* Account Card */}
+      {status === 'authenticated' && session?.user ? (
+        <div className="p-4 rounded-2xl bg-[#14161b] border border-white/[0.06] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-emerald-500/20 text-emerald-300 font-bold flex items-center justify-center text-sm border border-emerald-500/30">
+            <div className="w-10 h-10 rounded-full bg-[#52b788]/20 text-[#74d3a4] font-bold flex items-center justify-center text-sm">
               {(session.user.name || session.user.email || 'U')[0].toUpperCase()}
             </div>
             <div>
-              <p className="font-semibold text-white">
+              <p className="text-sm font-semibold text-white">
                 {session.user.name || session.user.email}
               </p>
-              <p className="text-[11px] text-emerald-400 font-mono">
-                {session.user.email} • Permanent Session Active (No Expiry)
+              <p className="text-xs text-[#9ca3af]">
+                {session.user.email} • Permanent session active
               </p>
             </div>
           </div>
           <button
             onClick={() => signOut({ callbackUrl: '/' })}
-            className="text-xs text-slate-400 hover:text-rose-400 transition-colors px-3 py-1.5 rounded-xl hover:bg-rose-500/10 border border-white/5"
-            title="Log out of this device"
+            className="text-xs text-[#9ca3af] hover:text-rose-400 px-3 py-1.5 rounded-lg hover:bg-rose-500/10 transition-colors self-start sm:self-auto"
           >
             Sign Out
           </button>
         </div>
-      )}
-
-      {/* Guest Notice (Subtle, Non-blocking) */}
-      {status === 'unauthenticated' && (
-        <div className="p-4 rounded-2xl glass-panel border border-white/10 mb-6 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-300">
-          <div className="flex items-center gap-2.5">
-            <Sparkles className="w-4 h-4 text-emerald-400 flex-shrink-0" />
-            <span>
-              <strong>Local Sanctuary Active:</strong> Your playlists and queued songs are preserved on this device.
-            </span>
-          </div>
+      ) : status === 'unauthenticated' ? (
+        <div className="p-4 rounded-2xl bg-[#14161b] border border-white/[0.06] flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-[#d1d5db]">
+          <span>Your playlists and offline downloads are saved right on this device.</span>
           <Link
             href="/login"
-            className="text-emerald-400 hover:text-emerald-300 font-semibold underline underline-offset-2 flex-shrink-0"
+            className="text-[#74d3a4] hover:underline font-semibold flex-shrink-0"
           >
-            Sign in to sync across devices →
+            Sign in to sync →
           </Link>
         </div>
-      )}
+      ) : null}
 
       {/* Tabs */}
-      <div className="flex items-center gap-2 mb-6 border-b border-white/10 pb-3">
-        <button
-          onClick={() => setActiveTab('playlists')}
-          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-medium transition-all ${
-            activeTab === 'playlists'
-              ? 'bg-white/10 text-white font-semibold'
-              : 'text-slate-400 hover:text-white'
-          }`}
-        >
-          <ListMusic className="w-3.5 h-3.5 text-indigo-400" />
-          <span>Playlists</span>
-          <span className="text-[10px] font-mono text-slate-400">({playlists.length})</span>
-        </button>
-
-        <button
-          onClick={() => setActiveTab('likes')}
-          className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-medium transition-all ${
-            activeTab === 'likes'
-              ? 'bg-white/10 text-white font-semibold'
-              : 'text-slate-400 hover:text-white'
-          }`}
-        >
-          <Heart className="w-3.5 h-3.5 text-rose-400" />
-          <span>Liked Soundscapes</span>
-          <span className="text-[10px] font-mono text-slate-400">({likedTracks.length})</span>
-        </button>
+      <div className="flex items-center gap-2 border-b border-white/[0.06] pb-3 overflow-x-auto scrollbar-none">
+        {(
+          [
+            { id: 'playlists', label: 'Playlists', count: playlists.length, icon: ListMusic },
+            { id: 'likes', label: 'Liked Songs', count: likedTracks.length, icon: Heart },
+            { id: 'offline', label: 'Offline', count: offlineEntries.length, icon: Download },
+          ] as const
+        ).map(({ id, label, count, icon: Icon }) => (
+          <button
+            key={id}
+            onClick={() => setActiveTab(id)}
+            className={`flex items-center gap-2 px-4 py-2 rounded-full text-xs font-medium whitespace-nowrap transition-colors ${
+              activeTab === id
+                ? 'bg-[#52b788] text-[#08120c] font-semibold'
+                : 'bg-[#171a21] text-[#d1d5db] hover:bg-[#20242e]'
+            }`}
+          >
+            <Icon className="w-3.5 h-3.5" />
+            <span>{label}</span>
+            <span className="font-mono text-[10px] opacity-80">{count}</span>
+          </button>
+        ))}
       </div>
 
-      {/* Tab 1: Custom Playlists */}
+      {/* Playlists Tab */}
       {activeTab === 'playlists' && (
-        <div>
-          {playlists.length === 0 ? (
-            <div className="text-center py-20 glass-panel rounded-3xl max-w-md mx-auto p-8">
-              <ListMusic className="w-12 h-12 text-slate-500 mx-auto mb-3" />
-              <h3 className="text-base font-semibold text-white">No playlists yet</h3>
-              <p className="text-xs text-slate-400 mt-1 max-w-xs mx-auto">
-                Create tailored sound journeys for driving, sleep, deep study, or meditation.
-              </p>
-              <button
-                onClick={() => setIsModalOpen(true)}
-                className="mt-5 inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold text-white glass-pill hover:bg-white/10"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Create Your First Playlist</span>
-              </button>
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {playlists.map((playlist) => {
-                const isExpanded = expandedPlaylistId === playlist.id;
-                const hasTracks = playlist.tracks.length > 0;
+        playlists.length === 0 ? (
+          <div className="text-center py-16 rounded-2xl bg-[#14161b] border border-white/[0.06] max-w-md mx-auto p-6">
+            <ListMusic className="w-10 h-10 text-[#6b7280] mx-auto mb-3" />
+            <h3 className="text-base font-semibold text-white">No playlists yet</h3>
+            <p className="text-xs text-[#9ca3af] mt-1">
+              Create calm mixes for coding, studying, or late-night unwinding.
+            </p>
+            <button
+              onClick={() => setIsModalOpen(true)}
+              className="mt-4 inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-semibold bg-[#52b788] text-[#08120c]"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Create Playlist
+            </button>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {playlists.map((playlist) => {
+              const isExpanded = expandedPlaylistId === playlist.id;
+              const hasTracks = playlist.tracks.length > 0;
 
-                return (
-                  <div
-                    key={playlist.id}
-                    className="p-5 rounded-3xl glass-panel glass-panel-hover flex flex-col justify-between border border-white/10 transition-all duration-200"
-                  >
-                    <div>
-                      {/* Playlist Banner / Cover */}
-                      <div className="relative aspect-video w-full rounded-2xl overflow-hidden mb-4 bg-slate-800 shadow-md group">
-                        <Image
-                          src={playlist.coverUrl || 'https://images.unsplash.com/photo-1518837695005-2083093ee35b?auto=format&fit=crop&w=400&q=80'}
-                          alt={playlist.name}
-                          fill
-                          sizes="(max-width: 768px) 100vw, 350px"
-                          className="object-cover group-hover:scale-105 transition-transform duration-300"
-                        />
-                        {hasTracks && (
-                          <button
-                            onClick={() => playPlaylist(playlist.id)}
-                            className="absolute bottom-3 right-3 w-11 h-11 rounded-full flex items-center justify-center text-white shadow-xl transition-all hover:scale-110 active:scale-95"
-                            style={{ backgroundColor: config.accentColor }}
-                            title="Play all tracks sequentially"
-                          >
-                            <Play className="w-5 h-5 fill-white ml-0.5" />
-                          </button>
-                        )}
-                        <div className="absolute top-3 left-3 px-2 py-0.5 rounded-full bg-black/60 backdrop-blur-md text-[10px] font-mono text-slate-300">
-                          {playlist.tracks.length} {playlist.tracks.length === 1 ? 'song' : 'songs'}
-                        </div>
-                      </div>
-
-                      {/* Title & Description */}
-                      <h3 className="text-base font-bold text-white tracking-tight truncate">
-                        {playlist.name}
-                      </h3>
-                      {playlist.description && (
-                        <p className="text-xs text-slate-400 mt-1 line-clamp-2">
-                          {playlist.description}
-                        </p>
+              return (
+                <div
+                  key={playlist.id}
+                  className="p-4 rounded-2xl bg-[#14161b] border border-white/[0.06] flex flex-col justify-between"
+                >
+                  <div>
+                    <div className="relative aspect-video w-full rounded-xl overflow-hidden mb-3 bg-[#1e222b] group">
+                      <Image
+                        src={
+                          playlist.coverUrl ||
+                          'https://images.unsplash.com/photo-1518837695005-2083093ee35b?auto=format&fit=crop&w=400&q=80'
+                        }
+                        alt={playlist.name}
+                        fill
+                        sizes="(max-width: 768px) 100vw, 350px"
+                        className="object-cover"
+                      />
+                      {hasTracks && (
+                        <button
+                          onClick={() => playPlaylist(playlist.id)}
+                          className="absolute bottom-2.5 right-2.5 w-10 h-10 rounded-full bg-[#52b788] text-[#08120c] flex items-center justify-center shadow-lg hover:scale-105 transition-transform"
+                          title="Play playlist"
+                        >
+                          <Play className="w-4 h-4 fill-current ml-0.5" />
+                        </button>
                       )}
+                      <span className="absolute top-2.5 left-2.5 px-2 py-0.5 rounded-full bg-black/65 text-[10px] font-mono text-white">
+                        {playlist.tracks.length} {playlist.tracks.length === 1 ? 'song' : 'songs'}
+                      </span>
                     </div>
 
-                    {/* Bottom Action Bar */}
-                    <div className="mt-4 pt-3 border-t border-white/10">
-                      <div className="flex items-center justify-between text-xs text-slate-400">
-                        {hasTracks ? (
-                          <div className="flex items-center gap-2">
+                    <h3 className="text-base font-semibold text-white truncate">
+                      {playlist.name}
+                    </h3>
+                    {playlist.description && (
+                      <p className="text-xs text-[#9ca3af] mt-0.5 line-clamp-2">
+                        {playlist.description}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="mt-4 pt-3 border-t border-white/[0.06]">
+                    <div className="flex items-center justify-between text-xs">
+                      {hasTracks ? (
+                        <div className="flex items-center gap-2">
+                          <button
+                            onClick={() => playPlaylist(playlist.id)}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full text-xs font-semibold bg-[#52b788] text-[#08120c]"
+                          >
+                            <Play className="w-3 h-3 fill-current" />
+                            Play
+                          </button>
+                          <button
+                            onClick={() => setExpandedPlaylistId(isExpanded ? null : playlist.id)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-[#d1d5db] hover:bg-white/[0.06]"
+                          >
+                            Tracks
+                            {isExpanded ? (
+                              <ChevronUp className="w-3.5 h-3.5" />
+                            ) : (
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      ) : (
+                        <Link
+                          href="/search"
+                          className="inline-flex items-center gap-1 text-xs text-[#9ca3af] hover:text-white"
+                        >
+                          <Search className="w-3 h-3" />
+                          Add songs
+                        </Link>
+                      )}
+
+                      <button
+                        onClick={() => deletePlaylist(playlist.id)}
+                        className="p-1.5 rounded-lg text-[#6b7280] hover:text-rose-400 hover:bg-rose-500/10"
+                        title="Delete playlist"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    {isExpanded && hasTracks && (
+                      <div className="mt-3 pt-3 border-t border-white/[0.06] space-y-1 max-h-48 overflow-y-auto pr-1">
+                        {playlist.tracks.map((track, idx) => (
+                          <div
+                            key={`${track.id}-${idx}`}
+                            onClick={() => playPlaylist(playlist.id, idx)}
+                            className="flex items-center justify-between p-2 rounded-lg text-xs cursor-pointer hover:bg-white/[0.05]"
+                          >
+                            <div className="min-w-0 flex-1 pr-2">
+                              <p className="truncate text-white font-medium">{track.title}</p>
+                              <p className="truncate text-[10px] text-[#9ca3af]">
+                                {track.artistName}
+                              </p>
+                            </div>
                             <button
-                              onClick={() => playPlaylist(playlist.id)}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold text-white transition-all active:scale-95"
-                              style={{ backgroundColor: config.accentColor }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                removeTrackFromPlaylist(playlist.id, track.id);
+                              }}
+                              className="p-1 text-[#6b7280] hover:text-rose-400"
+                              title="Remove"
                             >
-                              <Play className="w-3.5 h-3.5 fill-white" />
-                              <span>Play</span>
-                            </button>
-                            <button
-                              onClick={() => setExpandedPlaylistId(isExpanded ? null : playlist.id)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl hover:bg-white/10 text-slate-300 transition-colors"
-                            >
-                              <span>Tracks</span>
-                              {isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                              <X className="w-3.5 h-3.5" />
                             </button>
                           </div>
-                        ) : (
-                          <Link
-                            href="/search"
-                            className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-white"
-                          >
-                            <Search className="w-3 h-3" />
-                            <span>Add songs from search</span>
-                          </Link>
-                        )}
-
-                        <button
-                          onClick={() => deletePlaylist(playlist.id)}
-                          className="p-1.5 rounded-lg hover:text-rose-400 hover:bg-rose-500/10 transition-colors text-slate-400"
-                          title="Delete playlist"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        ))}
                       </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )
+      )}
 
-                      {/* Expanded Tracklist */}
-                      {isExpanded && hasTracks && (
-                        <div className="mt-3 pt-3 border-t border-white/10 space-y-1.5 max-h-52 overflow-y-auto pr-1 scrollbar-thin">
-                          {playlist.tracks.map((track, trackIdx) => {
-                            const isCurrent = currentTrack?.id === track.id;
-                            return (
-                              <div
-                                key={`${track.id}-${trackIdx}`}
-                                onClick={() => playPlaylist(playlist.id, trackIdx)}
-                                className={`flex items-center justify-between p-2 rounded-xl text-xs cursor-pointer transition-all group/item ${
-                                  isCurrent
-                                    ? 'bg-white/15 text-white font-medium'
-                                    : 'hover:bg-white/5 text-slate-300'
-                                }`}
-                              >
-                                <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                                  <span className="text-[10px] text-slate-400 font-mono w-4 flex-shrink-0">
-                                    {trackIdx + 1}
-                                  </span>
-                                  <div className="min-w-0 flex-1">
-                                    <p className={`truncate font-medium text-xs ${isCurrent ? 'text-white' : 'text-slate-200'}`}>
-                                      {track.title}
-                                    </p>
-                                    <p className="text-[10px] text-slate-400 truncate">
-                                      {track.artistName}
-                                    </p>
-                                  </div>
-                                </div>
-                                <div className="flex items-center gap-2 flex-shrink-0 ml-2">
-                                  <span className="text-[10px] font-mono text-slate-400">
-                                    {formatTime(track.duration)}
-                                  </span>
-                                  <button
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      removeTrackFromPlaylist(playlist.id, track.id);
-                                    }}
-                                    className="p-1 text-slate-500 hover:text-rose-400 transition-colors"
-                                    title="Remove song from playlist"
-                                  >
-                                    <X className="w-3.5 h-3.5" />
-                                  </button>
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
+      {/* Liked Songs Tab */}
+      {activeTab === 'likes' && (
+        likedTracks.length === 0 ? (
+          <div className="text-center py-16 rounded-2xl bg-[#14161b] border border-white/[0.06] max-w-md mx-auto p-6">
+            <FolderHeart className="w-10 h-10 text-[#6b7280] mx-auto mb-3" />
+            <h3 className="text-base font-semibold text-white">No liked songs yet</h3>
+            <p className="text-xs text-[#9ca3af] mt-1">
+              Tap the heart icon on any track to save it here.
+            </p>
+            <Link
+              href="/search"
+              className="mt-4 inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-medium bg-white/[0.08] text-white"
+            >
+              <Search className="w-3.5 h-3.5" />
+              Browse Music
+            </Link>
+          </div>
+        ) : (
+          <div className="space-y-3">
+            <button
+              onClick={() => playTrack(likedTracks[0], likedTracks)}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-[#52b788] text-[#08120c] text-xs font-semibold"
+            >
+              <Play className="w-3.5 h-3.5 fill-current" />
+              Play All Liked
+            </button>
+
+            <div className="rounded-2xl bg-[#121419] border border-white/[0.06] divide-y divide-white/[0.04] overflow-hidden">
+              {likedTracks.map((track, idx) => {
+                const isCurrent = currentTrack?.id === track.id;
+                return (
+                  <div
+                    key={`${track.id}-${idx}`}
+                    onClick={() => playTrack(track, likedTracks)}
+                    className={`flex items-center justify-between px-4 py-2.5 cursor-pointer ${
+                      isCurrent ? 'bg-white/[0.07]' : 'hover:bg-white/[0.04]'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3 min-w-0 flex-1">
+                      <div className="relative w-10 h-10 rounded-lg overflow-hidden bg-[#1e222b] flex-shrink-0">
+                        <Image
+                          src={track.coverUrl}
+                          alt={track.title}
+                          fill
+                          sizes="40px"
+                          className="object-cover"
+                        />
+                        {isCurrent && isPlaying && (
+                          <div className="absolute inset-0 bg-black/45 flex items-center justify-center">
+                            <Pause className="w-4 h-4 fill-white text-white" />
+                          </div>
+                        )}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-medium text-white truncate">{track.title}</p>
+                        <p className="text-xs text-[#9ca3af] truncate">{track.artistName}</p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-3 flex-shrink-0">
+                      <span className="text-xs font-mono text-[#6b7280]">
+                        {formatTime(track.duration)}
+                      </span>
+                      <Heart className="w-4 h-4 fill-[#52b788] text-[#52b788]" />
                     </div>
                   </div>
                 );
               })}
             </div>
-          )}
-        </div>
+          </div>
+        )
       )}
 
-      {/* Tab 2: Liked Tracks */}
-      {activeTab === 'likes' && (
-        <div>
-          {likedTracks.length > 0 && (
-            <div className="mb-4 flex items-center justify-between">
-              <button
-                onClick={() => playEntireCollection(likedTracks)}
-                className="flex items-center gap-2 px-4 py-2 rounded-xl glass-pill text-xs font-semibold text-white hover:bg-white/10"
-              >
-                <Play className="w-3.5 h-3.5 fill-white" />
-                <span>Play All Liked Soundscapes</span>
-              </button>
-            </div>
-          )}
+      {/* Offline Downloads Tab */}
+      {activeTab === 'offline' && (
+        <div className="space-y-4">
+          {/* Storage Usage Card */}
+          <div className="p-4 rounded-2xl bg-[#14161b] border border-white/[0.06] space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <HardDrive className="w-4 h-4 text-[#52b788]" />
+                <div>
+                  <p className="text-sm font-semibold text-white">
+                    Offline Storage • {formatBytes(offlineStorageBytes)} / {formatBytes(MAX_OFFLINE_BYTES)}
+                  </p>
+                  <p className="text-[11px] text-[#9ca3af]">
+                    {offlineEntries.length} of {MAX_OFFLINE_TRACKS} tracks saved • Upcoming direct-audio songs auto-cache as you listen
+                  </p>
+                </div>
+              </div>
 
-          {likedTracks.length === 0 ? (
-            <div className="text-center py-20 glass-panel rounded-3xl max-w-md mx-auto p-8">
-              <FolderHeart className="w-12 h-12 text-slate-500 mx-auto mb-3" />
-              <h3 className="text-base font-semibold text-white">No liked tracks yet</h3>
-              <p className="text-xs text-slate-400 mt-1 max-w-xs mx-auto">
-                Discover ambient tracks in search and tap the heart icon to save them to your sanctuary.
+              {offlineEntries.length > 0 && (
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => playTrack(offlineTracks[0], offlineTracks)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#52b788] text-[#08120c] text-xs font-semibold"
+                  >
+                    <Play className="w-3 h-3 fill-current" />
+                    Play All
+                  </button>
+                  <button
+                    onClick={clearOfflineCache}
+                    className="px-3 py-1.5 rounded-full bg-white/[0.06] hover:bg-rose-500/15 text-xs text-[#d1d5db] hover:text-rose-300 transition-colors"
+                  >
+                    Clear All
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+              <div
+                className="h-full bg-[#52b788] transition-all duration-300"
+                style={{ width: `${storagePercent}%` }}
+              />
+            </div>
+            <p className="text-[11px] text-[#6b7280]">
+              Note: Direct audio streams (Saavn, Jamendo, Audius) cache cleanly for offline use. Embedded YouTube streams cannot be stored offline by browsers.
+            </p>
+          </div>
+
+          {offlineEntries.length === 0 ? (
+            <div className="text-center py-14 rounded-2xl bg-[#14161b] border border-white/[0.06] max-w-md mx-auto p-6">
+              <Download className="w-9 h-9 text-[#6b7280] mx-auto mb-3" />
+              <h3 className="text-base font-semibold text-white">No offline tracks yet</h3>
+              <p className="text-xs text-[#9ca3af] mt-1">
+                Play any direct-audio song to auto-cache it, or tap the download icon.
               </p>
-              <Link
-                href="/search"
-                className="mt-5 inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-medium text-white glass-pill hover:bg-white/10"
-              >
-                <Search className="w-3.5 h-3.5" />
-                <span>Browse Music</span>
-              </Link>
             </div>
           ) : (
-            <div className="space-y-2">
-              {likedTracks.map((track, idx) => {
+            <div className="rounded-2xl bg-[#121419] border border-white/[0.06] divide-y divide-white/[0.04] overflow-hidden">
+              {offlineEntries.map(({ track, bytes }) => {
                 const isCurrent = currentTrack?.id === track.id;
-
                 return (
                   <div
-                    key={`${track.id}-${idx}`}
-                    onClick={() => playTrack(track, likedTracks)}
-                    className={`group flex items-center justify-between p-3 rounded-2xl glass-panel glass-panel-hover cursor-pointer border ${
-                      isCurrent ? 'ring-1 ring-white/20' : 'border-white/5'
+                    key={track.id}
+                    onClick={() => playTrack(track, offlineTracks)}
+                    className={`flex items-center justify-between gap-3 px-4 py-2.5 cursor-pointer ${
+                      isCurrent ? 'bg-white/[0.07]' : 'hover:bg-white/[0.04]'
                     }`}
                   >
                     <div className="flex items-center gap-3 min-w-0 flex-1">
-                      <div className="relative w-11 h-11 rounded-xl overflow-hidden flex-shrink-0 bg-slate-800">
+                      <div className="relative w-10 h-10 rounded-lg overflow-hidden bg-[#1e222b] flex-shrink-0">
                         <Image
                           src={track.coverUrl}
                           alt={track.title}
                           fill
-                          sizes="44px"
+                          sizes="40px"
                           className="object-cover"
                         />
-                        {isCurrent && isPlaying && (
-                          <div className="absolute inset-0 bg-black/40 flex items-center justify-center">
-                            <Pause className="w-4 h-4 fill-white text-white" />
-                          </div>
-                        )}
                       </div>
-
                       <div className="min-w-0 flex-1">
-                        <h4 className={`text-xs font-semibold truncate ${isCurrent ? 'text-white' : 'text-slate-200'}`}>
-                          {track.title}
-                        </h4>
-                        <p className="text-[11px] text-slate-400 truncate">{track.artistName}</p>
+                        <div className="flex items-center gap-1.5">
+                          <p className="text-sm font-medium text-white truncate">{track.title}</p>
+                          <CheckCircle2 className="w-3.5 h-3.5 text-[#52b788] flex-shrink-0" />
+                        </div>
+                        <p className="text-xs text-[#9ca3af] truncate">{track.artistName}</p>
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-4 pl-3 flex-shrink-0">
-                      <span className="text-[11px] font-mono text-slate-400">{formatTime(track.duration)}</span>
-                      <Heart className="w-4 h-4 fill-rose-500 text-rose-500" />
+                    <div className="flex items-center gap-3 flex-shrink-0">
+                      <span className="text-[11px] font-mono text-[#6b7280] hidden sm:inline">
+                        {formatBytes(bytes)}
+                      </span>
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          removeTrackOffline(track.id);
+                        }}
+                        className="p-1.5 rounded-lg text-[#6b7280] hover:text-rose-400 hover:bg-rose-500/10"
+                        title="Remove offline copy"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
                     </div>
                   </div>
                 );
@@ -457,13 +521,13 @@ export default function LibraryPage() {
 
       {/* Create Playlist Modal */}
       {isModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-md animate-in fade-in duration-200">
-          <div className="glass-panel rounded-3xl p-6 w-full max-w-md border border-white/10 shadow-2xl relative bg-[#0c1420]/95 text-white">
-            <div className="flex items-center justify-between mb-4 pb-3 border-b border-white/10">
-              <h3 className="text-base font-bold text-white">Create New Sanctuary Playlist</h3>
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-md">
+          <div className="rounded-2xl p-6 w-full max-w-md border border-white/[0.08] shadow-2xl bg-[#14161b] text-white">
+            <div className="flex items-center justify-between mb-4 pb-3 border-b border-white/[0.06]">
+              <h3 className="text-base font-bold text-white">Create Playlist</h3>
               <button
                 onClick={() => setIsModalOpen(false)}
-                className="p-1 rounded-lg text-slate-400 hover:text-white"
+                className="p-1 rounded-lg text-[#9ca3af] hover:text-white"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -471,25 +535,29 @@ export default function LibraryPage() {
 
             <form onSubmit={handleCreatePlaylist} className="space-y-4">
               <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1.5">Playlist Name</label>
+                <label className="block text-xs font-medium text-[#d1d5db] mb-1.5">
+                  Name
+                </label>
                 <input
                   type="text"
                   required
                   placeholder="e.g. Midnight Coding Flow"
                   value={newPlaylistName}
                   onChange={(e) => setNewPlaylistName(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-black/40 border border-white/10 text-white placeholder-slate-500 text-xs focus:outline-none focus:ring-1"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#0e1014] border border-white/[0.08] text-white placeholder-[#6b7280] text-sm focus:outline-none focus:border-[#52b788]/60"
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1.5">Description (Optional)</label>
+                <label className="block text-xs font-medium text-[#d1d5db] mb-1.5">
+                  Description (Optional)
+                </label>
                 <textarea
                   rows={3}
-                  placeholder="Deep alpha frequencies for uninterrupted focus..."
+                  placeholder="Calm tracks for deep focus..."
                   value={newPlaylistDesc}
                   onChange={(e) => setNewPlaylistDesc(e.target.value)}
-                  className="w-full px-3.5 py-2 rounded-xl bg-black/40 border border-white/10 text-white placeholder-slate-500 text-xs focus:outline-none focus:ring-1"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#0e1014] border border-white/[0.08] text-white placeholder-[#6b7280] text-sm focus:outline-none focus:border-[#52b788]/60"
                 />
               </div>
 
@@ -497,15 +565,14 @@ export default function LibraryPage() {
                 <button
                   type="button"
                   onClick={() => setIsModalOpen(false)}
-                  className="px-4 py-2 rounded-xl text-xs font-medium text-slate-400 hover:text-white"
+                  className="px-4 py-2 rounded-full text-xs font-medium text-[#9ca3af] hover:text-white"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={isSubmitting || !newPlaylistName.trim()}
-                  className="px-5 py-2 rounded-xl text-xs font-semibold text-white shadow disabled:opacity-50"
-                  style={{ backgroundColor: config.accentColor }}
+                  className="px-5 py-2 rounded-full text-xs font-semibold bg-[#52b788] hover:bg-[#64c898] text-[#08120c] disabled:opacity-50"
                 >
                   {isSubmitting ? 'Creating...' : 'Create'}
                 </button>
@@ -514,7 +581,6 @@ export default function LibraryPage() {
           </div>
         </div>
       )}
-
     </div>
   );
 }

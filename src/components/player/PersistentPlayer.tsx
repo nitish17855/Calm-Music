@@ -2,8 +2,8 @@
 
 import React, { useState } from 'react';
 import { usePlayer } from '@/context/PlayerContext';
-import { useMood } from '@/context/MoodContext';
 import { formatTime } from '@/lib/utils';
+import { isCacheableTrack } from '@/lib/offlineCache';
 import Image from 'next/image';
 import {
   Play,
@@ -16,8 +16,11 @@ import {
   Volume2,
   VolumeX,
   ListMusic,
-  ChevronUp,
-  X,
+  ChevronDown,
+  Download,
+  CheckCircle2,
+  Loader2,
+  Sparkles,
 } from 'lucide-react';
 import QueueDrawer from './QueueDrawer';
 import AudioVisualizerBars from '@/components/visuals/AudioVisualizerBars';
@@ -29,6 +32,7 @@ export default function PersistentPlayer() {
     isPlaying,
     currentTime,
     duration,
+    bufferedPercent,
     volume,
     isMuted,
     repeatMode,
@@ -42,17 +46,23 @@ export default function PersistentPlayer() {
     toggleShuffle,
     nextTrack,
     prevTrack,
-    audioEnergy,
+    isTrackCached,
+    downloadingTrackIds,
+    saveTrackOffline,
+    removeTrackOffline,
   } = usePlayer();
 
-  const { config } = useMood();
   const [isQueueOpen, setIsQueueOpen] = useState(false);
   const [isCustomModalOpen, setIsCustomModalOpen] = useState(false);
   const [isMobileExpanded, setIsMobileExpanded] = useState(false);
+  const [offlineNote, setOfflineNote] = useState<string | null>(null);
 
   if (!currentTrack) return null;
 
-  const progressPercent = duration > 0 ? (currentTime / duration) * 100 : 0;
+  const progressPercent = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
+  const cached = isTrackCached(currentTrack.id);
+  const downloading = downloadingTrackIds.has(currentTrack.id);
+  const canCache = isCacheableTrack(currentTrack);
 
   const handleSeek = (e: React.MouseEvent<HTMLDivElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -61,38 +71,31 @@ export default function PersistentPlayer() {
     seek(newProgress * duration);
   };
 
+  const handleToggleOffline = async (e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    if (cached) {
+      await removeTrackOffline(currentTrack.id);
+      setOfflineNote('Removed from offline storage');
+    } else {
+      const res = await saveTrackOffline(currentTrack);
+      setOfflineNote(res.ok ? 'Saved for offline listening' : res.reason || 'Could not save offline');
+    }
+    setTimeout(() => setOfflineNote(null), 2200);
+  };
+
   return (
     <>
-      {/* ------------------------------------------------------------- */}
-      {/* MOBILE COMPACT BOTTOM DOCK (< sm) - Sleek, Touch-Friendly     */}
-      {/* ------------------------------------------------------------- */}
-      <div className="fixed bottom-0 left-0 right-0 z-40 sm:hidden pointer-events-auto bg-[#070e17]/96 backdrop-blur-2xl border-t border-white/15 shadow-[0_-8px_30px_rgba(0,0,0,0.8)] pb-[max(0.4rem,env(safe-area-inset-bottom))]">
-        {/* Micro Timeline Scrubber at the top edge of mobile bar */}
-        <div
-          className="relative w-full h-1 bg-white/10 cursor-pointer"
-          onClick={handleSeek}
-          role="slider"
-          aria-valuenow={currentTime}
-          aria-valuemin={0}
-          aria-valuemax={duration}
-        >
-          <div
-            className="absolute top-0 bottom-0 left-0 transition-all duration-100"
-            style={{
-              width: `${progressPercent}%`,
-              backgroundColor: config.accentColor,
-            }}
-          />
-        </div>
-
-        {/* Mobile Control Bar Content */}
-        <div className="flex items-center justify-between gap-2 px-3 py-1.5">
-          {/* Album Art & Title -> Tapping expands to full MBUX controls */}
+      {/* --------------------------------------------------------------- */}
+      {/* MOBILE FLOATING MINI-PLAYER (sits cleanly above bottom nav)     */}
+      {/* --------------------------------------------------------------- */}
+      <div className="lg:hidden fixed left-2 right-2 bottom-[calc(56px+env(safe-area-inset-bottom)+6px)] z-40 rounded-xl bg-[#181b22]/96 backdrop-blur-2xl border border-white/[0.08] shadow-[0_10px_30px_rgba(0,0,0,0.65)] overflow-hidden">
+        <div className="flex items-center justify-between gap-2 px-2.5 py-2">
+          {/* Artwork & Track Info */}
           <div
             onClick={() => setIsMobileExpanded(true)}
-            className="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer active:opacity-80 transition-opacity"
+            className="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer"
           >
-            <div className="relative w-10 h-10 rounded-xl overflow-hidden flex-shrink-0 bg-slate-800 shadow-md">
+            <div className="relative w-10 h-10 rounded-lg overflow-hidden flex-shrink-0 bg-[#232732]">
               <Image
                 src={currentTrack.coverUrl}
                 alt={currentTrack.title}
@@ -100,447 +103,450 @@ export default function PersistentPlayer() {
                 sizes="40px"
                 className="object-cover"
               />
-              {isPlaying && (
-                <div
-                  className="absolute inset-0 border-2 rounded-xl pointer-events-none"
-                  style={{ borderColor: config.accentColor }}
-                />
-              )}
             </div>
             <div className="min-w-0 flex-1">
-              <h4 className="text-xs font-semibold text-white truncate tracking-tight">
-                {currentTrack.title}
-              </h4>
-              <p className="text-[10px] text-slate-400 truncate mt-0.5">
+              <div className="flex items-center gap-1.5">
+                <h4 className="text-xs font-semibold text-white truncate">
+                  {currentTrack.title}
+                </h4>
+                {cached && (
+                  <CheckCircle2 className="w-3 h-3 text-[#52b788] flex-shrink-0" />
+                )}
+              </div>
+              <p className="text-[11px] text-[#9ca3af] truncate">
                 {currentTrack.artistName}
               </p>
             </div>
           </div>
 
-          {/* Playback Controls & Queue */}
-          <div className="flex items-center gap-1.5 flex-shrink-0">
+          {/* Controls */}
+          <div className="flex items-center gap-1 flex-shrink-0">
             <button
-              onClick={prevTrack}
-              className="p-1.5 rounded-lg text-slate-300 hover:text-white active:scale-95 transition-all"
-              title="Previous Track"
-              aria-label="Previous Track"
+              onClick={handleToggleOffline}
+              className="p-2 text-[#9ca3af] hover:text-white"
+              aria-label={cached ? 'Saved offline' : 'Save offline'}
             >
-              <SkipBack className="w-4 h-4" />
+              {downloading ? (
+                <Loader2 className="w-4 h-4 animate-spin text-[#52b788]" />
+              ) : cached ? (
+                <CheckCircle2 className="w-4 h-4 text-[#52b788]" />
+              ) : (
+                <Download className={`w-4 h-4 ${canCache ? '' : 'opacity-40'}`} />
+              )}
             </button>
 
             <button
               onClick={togglePlay}
-              className="w-9 h-9 rounded-full flex items-center justify-center text-white shadow-md active:scale-95 transition-transform"
-              style={{
-                backgroundColor: config.accentColor,
-                boxShadow: `0 4px 14px -2px ${config.accentColor}80`,
-              }}
-              title={isPlaying ? 'Pause' : 'Play'}
+              className="w-8 h-8 rounded-full bg-[#52b788] text-[#08120c] flex items-center justify-center active:scale-95 transition-transform"
               aria-label={isPlaying ? 'Pause' : 'Play'}
             >
               {isPlaying ? (
-                <Pause className="w-4 h-4 fill-white" />
+                <Pause className="w-4 h-4 fill-current" />
               ) : (
-                <Play className="w-4 h-4 fill-white ml-0.5" />
+                <Play className="w-4 h-4 fill-current ml-0.5" />
               )}
             </button>
 
             <button
               onClick={nextTrack}
-              className="p-1.5 rounded-lg text-slate-300 hover:text-white active:scale-95 transition-all"
-              title="Next Track"
-              aria-label="Next Track"
+              className="p-1.5 text-[#d1d5db] hover:text-white"
+              aria-label="Next track"
             >
               <SkipForward className="w-4 h-4" />
             </button>
+          </div>
+        </div>
+
+        {/* Hairline buffer + playback progress bar at bottom edge */}
+        <div className="relative w-full h-[2px] bg-white/10">
+          <div
+            className="absolute top-0 bottom-0 left-0 bg-white/25 transition-all duration-300"
+            style={{ width: `${bufferedPercent}%` }}
+          />
+          <div
+            className="absolute top-0 bottom-0 left-0 bg-[#52b788] transition-all duration-150"
+            style={{ width: `${progressPercent}%` }}
+          />
+        </div>
+      </div>
+
+      {/* --------------------------------------------------------------- */}
+      {/* DESKTOP SPOTIFY-STYLE FULL-WIDTH BOTTOM BAR (lg+)               */}
+      {/* --------------------------------------------------------------- */}
+      <footer className="hidden lg:flex fixed bottom-0 left-0 right-0 h-[84px] z-40 bg-[#0c0e12]/96 backdrop-blur-2xl border-t border-white/[0.06] px-5 items-center justify-between gap-4">
+        {/* Left: Artwork, Track Info & Offline Toggle */}
+        <div className="flex items-center gap-3.5 min-w-0 w-[30%] max-w-[340px]">
+          <div className="relative w-12 h-12 rounded-lg overflow-hidden flex-shrink-0 bg-[#1c1f27] shadow-md">
+            <Image
+              src={currentTrack.coverUrl}
+              alt={currentTrack.title}
+              fill
+              sizes="48px"
+              className="object-cover"
+            />
+          </div>
+
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5">
+              <h4 className="text-sm font-semibold text-white truncate">
+                {currentTrack.title}
+              </h4>
+              {cached && (
+                <span title="Available offline">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-[#52b788] flex-shrink-0" />
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-[#9ca3af] truncate mt-0.5">
+              {currentTrack.artistName}
+            </p>
+            {offlineNote && (
+              <p className="text-[10px] text-[#74d3a4] truncate mt-0.5">{offlineNote}</p>
+            )}
+          </div>
+
+          <button
+            onClick={handleToggleOffline}
+            title={
+              cached
+                ? 'Saved offline (click to remove)'
+                : canCache
+                ? 'Download for offline listening'
+                : 'YouTube streams cannot be saved offline'
+            }
+            className={`p-2 rounded-lg transition-colors flex-shrink-0 ${
+              cached
+                ? 'text-[#52b788] hover:bg-[#52b788]/10'
+                : canCache
+                ? 'text-[#9ca3af] hover:text-white hover:bg-white/[0.06]'
+                : 'text-[#4b5563] cursor-not-allowed'
+            }`}
+          >
+            {downloading ? (
+              <Loader2 className="w-4 h-4 animate-spin text-[#52b788]" />
+            ) : cached ? (
+              <CheckCircle2 className="w-4 h-4" />
+            ) : (
+              <Download className="w-4 h-4" />
+            )}
+          </button>
+        </div>
+
+        {/* Center: Transport & Buffer-Aware Scrubber */}
+        <div className="flex flex-col items-center flex-1 max-w-xl">
+          <div className="flex items-center gap-4">
+            <button
+              onClick={toggleShuffle}
+              className={`p-1.5 rounded-lg transition-colors ${
+                isShuffle ? 'text-[#52b788]' : 'text-[#9ca3af] hover:text-white'
+              }`}
+              title="Shuffle"
+              aria-label="Shuffle"
+            >
+              <Shuffle className="w-4 h-4" />
+            </button>
 
             <button
-              onClick={() => setIsQueueOpen(true)}
-              className="p-1.5 rounded-lg text-slate-300 hover:text-white relative active:scale-95 transition-all ml-1"
-              title="Queue"
-              aria-label="Queue"
+              onClick={prevTrack}
+              className="p-1.5 text-[#d1d5db] hover:text-white transition-colors"
+              title="Previous"
+              aria-label="Previous track"
             >
-              <ListMusic className="w-4 h-4" />
-              {queue.length > 0 && (
-                <span className="absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-emerald-500 text-black text-[8px] font-bold flex items-center justify-center">
-                  {queue.length}
-                </span>
+              <SkipBack className="w-[18px] h-[18px] fill-current" />
+            </button>
+
+            <button
+              onClick={togglePlay}
+              className="w-9 h-9 rounded-full bg-white hover:bg-[#e5e7eb] text-[#0a0b0e] flex items-center justify-center transition-transform hover:scale-105 active:scale-95 shadow-sm"
+              title={isPlaying ? 'Pause (Space)' : 'Play (Space)'}
+              aria-label={isPlaying ? 'Pause' : 'Play'}
+            >
+              {isPlaying ? (
+                <Pause className="w-4 h-4 fill-current" />
+              ) : (
+                <Play className="w-4 h-4 fill-current ml-0.5" />
               )}
             </button>
 
             <button
-              onClick={() => setIsMobileExpanded(true)}
-              className="p-1 rounded-lg text-slate-400 hover:text-white"
-              title="Expand Controls"
-              aria-label="Expand player"
+              onClick={nextTrack}
+              className="p-1.5 text-[#d1d5db] hover:text-white transition-colors"
+              title="Next"
+              aria-label="Next track"
             >
-              <ChevronUp className="w-3.5 h-3.5" />
+              <SkipForward className="w-[18px] h-[18px] fill-current" />
+            </button>
+
+            <button
+              onClick={toggleRepeat}
+              className={`p-1.5 rounded-lg transition-colors ${
+                repeatMode !== 'off' ? 'text-[#52b788]' : 'text-[#9ca3af] hover:text-white'
+              }`}
+              title={`Repeat: ${repeatMode}`}
+              aria-label="Repeat"
+            >
+              {repeatMode === 'one' ? (
+                <Repeat1 className="w-4 h-4" />
+              ) : (
+                <Repeat className="w-4 h-4" />
+              )}
             </button>
           </div>
-        </div>
-      </div>
 
-      {/* ------------------------------------------------------------- */}
-      {/* DESKTOP DOCKED BOTTOM BAR (sm:block) - Centered & Unobtrusive */}
-      {/* ------------------------------------------------------------- */}
-      <div className="hidden sm:block fixed bottom-3 left-1/2 -translate-x-1/2 w-[95vw] max-w-4xl z-40 pointer-events-auto">
-        <div className="glass-panel rounded-2xl lg:rounded-3xl px-4 py-2.5 shadow-2xl border border-white/15 bg-[#070e17]/92 backdrop-blur-2xl flex flex-col gap-1.5">
-          {/* Main Controls Row */}
-          <div className="flex items-center justify-between gap-3">
-            
-            {/* Left: Track Information & Live Equalizer Visualizer */}
-            <div className="flex items-center gap-3 min-w-0 max-w-[32%] sm:max-w-[280px]">
-              <div className="relative w-11 h-11 rounded-xl overflow-hidden flex-shrink-0 bg-slate-800 shadow-md">
-                <Image
-                  src={currentTrack.coverUrl}
-                  alt={currentTrack.title}
-                  fill
-                  sizes="44px"
-                  className="object-cover"
-                />
-                {isPlaying && (
-                  <div
-                    className="absolute inset-0 border-2 rounded-xl pointer-events-none transition-all duration-150"
-                    style={{
-                      borderColor: config.accentColor,
-                      opacity: 0.4 + audioEnergy * 0.6,
-                    }}
-                  />
-                )}
-              </div>
+          {/* Progress Bar with visible buffered ahead indicator */}
+          <div className="w-full flex items-center gap-2.5 mt-1.5">
+            <span className="text-[11px] font-mono text-[#9ca3af] w-9 text-right">
+              {formatTime(currentTime)}
+            </span>
 
-              <div className="min-w-0 flex-1">
-                <h4 className="text-xs sm:text-sm font-semibold text-white truncate tracking-tight">
-                  {currentTrack.title}
-                </h4>
-                <div className="flex items-center gap-1.5 text-[11px] text-slate-400 truncate">
-                  <span className="truncate">{currentTrack.artistName}</span>
-                  <span className="w-1 h-1 rounded-full bg-slate-600 flex-shrink-0" />
-                  <span
-                    className="text-[9px] font-mono uppercase tracking-wider px-1 py-0.2 rounded font-semibold"
-                    style={{
-                      backgroundColor: `${config.accentColor}20`,
-                      color: config.accentColor,
-                    }}
-                  >
-                    {currentTrack.source}
-                  </span>
-                </div>
-              </div>
-
-              {/* Dynamic Equalizer Bars */}
-              <div className="hidden lg:block flex-shrink-0 pl-1">
-                <AudioVisualizerBars barCount={10} height={22} compact />
-              </div>
-            </div>
-
-            {/* Center: Playback Transport & Scrubber */}
-            <div className="flex flex-col items-center flex-1 max-w-md">
-              <div className="flex items-center gap-3">
-                {/* Shuffle */}
-                <button
-                  onClick={toggleShuffle}
-                  className={`p-1 rounded-lg transition-colors ${
-                    isShuffle ? 'text-emerald-400' : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                  style={{ color: isShuffle ? config.accentColor : undefined }}
-                  title="Shuffle queue"
-                  aria-label="Shuffle"
-                >
-                  <Shuffle className="w-3.5 h-3.5" />
-                </button>
-
-                {/* Previous */}
-                <button
-                  onClick={prevTrack}
-                  className="p-1 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition-colors"
-                  title="Previous track"
-                  aria-label="Previous track"
-                >
-                  <SkipBack className="w-4 h-4" />
-                </button>
-
-                {/* Play / Pause */}
-                <button
-                  onClick={togglePlay}
-                  className="w-9 h-9 rounded-full flex items-center justify-center text-white transition-transform duration-200 hover:scale-105 active:scale-95 shadow-md"
-                  style={{
-                    backgroundColor: config.accentColor,
-                    boxShadow: `0 4px 16px -2px ${config.accentColor}80`,
-                  }}
-                  title={isPlaying ? 'Pause (Space)' : 'Play (Space)'}
-                  aria-label={isPlaying ? 'Pause' : 'Play'}
-                >
-                  {isPlaying ? (
-                    <Pause className="w-4 h-4 fill-white" />
-                  ) : (
-                    <Play className="w-4 h-4 fill-white ml-0.5" />
-                  )}
-                </button>
-
-                {/* Next */}
-                <button
-                  onClick={nextTrack}
-                  className="p-1 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition-colors"
-                  title="Next track"
-                  aria-label="Next track"
-                >
-                  <SkipForward className="w-4 h-4" />
-                </button>
-
-                {/* Repeat */}
-                <button
-                  onClick={toggleRepeat}
-                  className={`p-1 rounded-lg transition-colors ${
-                    repeatMode !== 'off' ? 'text-emerald-400' : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                  style={{ color: repeatMode !== 'off' ? config.accentColor : undefined }}
-                  title={`Repeat: ${repeatMode}`}
-                  aria-label="Repeat mode"
-                >
-                  {repeatMode === 'one' ? <Repeat1 className="w-3.5 h-3.5" /> : <Repeat className="w-3.5 h-3.5" />}
-                </button>
-              </div>
-
-              {/* Progress Bar & Timestamps */}
-              <div className="w-full flex items-center gap-2 mt-1">
-                <span className="text-[10px] font-mono text-slate-400 w-8 text-right">
-                  {formatTime(currentTime)}
-                </span>
-
+            <div
+              className="relative flex-1 h-4 flex items-center cursor-pointer group"
+              onClick={handleSeek}
+              role="slider"
+              aria-valuenow={currentTime}
+              aria-valuemin={0}
+              aria-valuemax={duration}
+              aria-label="Seek progress"
+            >
+              <div className="relative w-full h-1 rounded-full bg-white/15 overflow-hidden">
+                {/* Downloaded / buffered ahead bar */}
                 <div
-                  className="relative flex-1 h-1.5 bg-white/10 rounded-full cursor-pointer group py-1"
-                  onClick={handleSeek}
-                  role="slider"
-                  aria-valuenow={currentTime}
-                  aria-valuemin={0}
-                  aria-valuemax={duration}
-                  aria-label="Seek progress slider"
-                >
-                  <div
-                    className="absolute top-1 bottom-1 left-0 rounded-full transition-all duration-100"
-                    style={{
-                      width: `${progressPercent}%`,
-                      backgroundColor: config.accentColor,
-                    }}
-                  />
-                  <div
-                    className="absolute top-1/2 -translate-y-1/2 w-3 h-3 rounded-full bg-white opacity-0 group-hover:opacity-100 shadow transition-opacity"
-                    style={{ left: `calc(${progressPercent}% - 6px)` }}
-                  />
-                </div>
-
-                <span className="text-[10px] font-mono text-slate-400 w-8">
-                  {formatTime(duration)}
-                </span>
-              </div>
-            </div>
-
-            {/* Right: Volume & Queue */}
-            <div className="flex items-center gap-2.5 justify-end min-w-0 max-w-[32%] sm:max-w-[240px]">
-              {/* Volume Slider */}
-              <div className="flex items-center gap-1.5">
-                <button
-                  onClick={toggleMute}
-                  className="text-slate-400 hover:text-white transition-colors"
-                  title={isMuted ? 'Unmute' : 'Mute'}
-                >
-                  {isMuted || volume === 0 ? (
-                    <VolumeX className="w-3.5 h-3.5" />
-                  ) : (
-                    <Volume2 className="w-3.5 h-3.5" />
-                  )}
-                </button>
-
-                <input
-                  type="range"
-                  min="0"
-                  max="1"
-                  step="0.01"
-                  value={isMuted ? 0 : volume}
-                  onChange={(e) => setVolume(parseFloat(e.target.value))}
-                  className="w-14 h-1 bg-white/15 rounded-full appearance-none cursor-pointer"
-                  style={{ accentColor: config.accentColor }}
-                  aria-label="Volume slider"
+                  className="absolute inset-y-0 left-0 bg-white/25 transition-all duration-300"
+                  style={{ width: `${bufferedPercent}%` }}
+                />
+                {/* Current playback progress */}
+                <div
+                  className="absolute inset-y-0 left-0 bg-[#52b788] group-hover:bg-[#64c898] transition-all duration-100"
+                  style={{ width: `${progressPercent}%` }}
                 />
               </div>
-
-              {/* Queue Button */}
-              <button
-                onClick={() => setIsQueueOpen((prev) => !prev)}
-                className={`flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs font-medium transition-all ${
-                  isQueueOpen ? 'bg-white/15 text-white' : 'text-slate-300 hover:bg-white/5 hover:text-white'
-                }`}
-                title="Toggle Queue"
-                aria-label="Open queue drawer"
-              >
-                <ListMusic className="w-3.5 h-3.5" />
-                <span className="text-[11px] font-mono">{queue.length}</span>
-              </button>
+              <div
+                className="absolute w-3 h-3 rounded-full bg-white shadow opacity-0 group-hover:opacity-100 transition-opacity -translate-x-1/2"
+                style={{ left: `${progressPercent}%` }}
+              />
             </div>
 
+            <span className="text-[11px] font-mono text-[#9ca3af] w-9">
+              {formatTime(duration)}
+            </span>
           </div>
         </div>
-      </div>
 
-      {/* ------------------------------------------------------------- */}
-      {/* MOBILE EXPANDED FULL MBUX MODAL (< sm)                         */}
-      {/* ------------------------------------------------------------- */}
+        {/* Right: Equalizer, Volume & Queue */}
+        <div className="flex items-center justify-end gap-3 w-[30%] max-w-[300px]">
+          <div className="hidden xl:block">
+            <AudioVisualizerBars barCount={8} height={18} compact />
+          </div>
+
+          <button
+            onClick={() => setIsQueueOpen((prev) => !prev)}
+            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+              isQueueOpen
+                ? 'bg-[#52b788]/15 text-[#74d3a4]'
+                : 'text-[#9ca3af] hover:text-white hover:bg-white/[0.06]'
+            }`}
+            title="Play queue & smart autoplay"
+            aria-label="Queue"
+          >
+            <ListMusic className="w-4 h-4" />
+            <span className="font-mono text-[11px]">{queue.length}</span>
+          </button>
+
+          <div className="flex items-center gap-2">
+            <button
+              onClick={toggleMute}
+              className="text-[#9ca3af] hover:text-white transition-colors"
+              aria-label={isMuted ? 'Unmute' : 'Mute'}
+            >
+              {isMuted || volume === 0 ? (
+                <VolumeX className="w-4 h-4" />
+              ) : (
+                <Volume2 className="w-4 h-4" />
+              )}
+            </button>
+            <input
+              type="range"
+              min="0"
+              max="1"
+              step="0.01"
+              value={isMuted ? 0 : volume}
+              onChange={(e) => setVolume(parseFloat(e.target.value))}
+              className="w-20 h-1 bg-white/15 rounded-full appearance-none cursor-pointer accent-[#52b788]"
+              aria-label="Volume"
+            />
+          </div>
+        </div>
+      </footer>
+
+      {/* --------------------------------------------------------------- */}
+      {/* MOBILE FULL-SCREEN "NOW PLAYING" SHEET                          */}
+      {/* --------------------------------------------------------------- */}
       {isMobileExpanded && (
-        <div className="fixed inset-0 z-50 sm:hidden flex flex-col justify-end bg-black/85 backdrop-blur-xl animate-in fade-in duration-200 pointer-events-auto">
-          <div className="w-full bg-[#0a1219] border-t border-white/20 rounded-t-3xl p-5 shadow-2xl text-white max-h-[90vh] overflow-y-auto animate-in slide-in-from-bottom duration-300">
-            {/* Top Bar */}
-            <div className="flex items-center justify-between pb-3 border-b border-white/10 mb-4">
-              <div className="flex items-center gap-2">
-                <span className="w-2 h-2 rounded-full bg-orange-400 animate-pulse" />
-                <span className="font-mono text-xs uppercase font-semibold text-slate-300">
-                  MBUX Infotainment
-                </span>
-              </div>
-              <button
-                onClick={() => setIsMobileExpanded(false)}
-                className="p-1.5 rounded-full bg-white/10 text-slate-300 hover:text-white"
-                aria-label="Close modal"
-              >
-                <X className="w-4 h-4" />
-              </button>
+        <div className="fixed inset-0 z-50 lg:hidden flex flex-col bg-gradient-to-b from-[#17211e] via-[#0d0f13] to-[#08090c] text-white animate-in fade-in slide-in-from-bottom duration-250 px-6 pt-[max(1.5rem,env(safe-area-inset-top))] pb-[max(2rem,env(safe-area-inset-bottom))]">
+          {/* Header */}
+          <div className="flex items-center justify-between mb-6">
+            <button
+              onClick={() => setIsMobileExpanded(false)}
+              className="p-2 -ml-2 rounded-full text-[#d1d5db] hover:text-white hover:bg-white/10"
+              aria-label="Collapse player"
+            >
+              <ChevronDown className="w-6 h-6" />
+            </button>
+            <span className="text-[11px] uppercase tracking-[0.18em] text-[#9ca3af] font-semibold">
+              Now Playing
+            </span>
+            <button
+              onClick={() => {
+                setIsQueueOpen(true);
+                setIsMobileExpanded(false);
+              }}
+              className="p-2 -mr-2 rounded-full text-[#d1d5db] hover:text-white hover:bg-white/10"
+              aria-label="Open queue"
+            >
+              <ListMusic className="w-5 h-5" />
+            </button>
+          </div>
+
+          {/* Album Art */}
+          <div className="flex-1 flex flex-col items-center justify-center min-h-0">
+            <div className="relative w-64 h-64 sm:w-72 sm:h-72 rounded-2xl overflow-hidden shadow-[0_24px_60px_rgba(0,0,0,0.6)] border border-white/[0.08]">
+              <Image
+                src={currentTrack.coverUrl}
+                alt={currentTrack.title}
+                fill
+                sizes="288px"
+                className="object-cover"
+              />
             </div>
 
-            {/* Album Cover & Details */}
-            <div className="flex flex-col items-center text-center my-4">
-              <div className="relative w-44 h-44 rounded-2xl overflow-hidden shadow-2xl border border-white/15 mb-4">
-                <Image
-                  src={currentTrack.coverUrl}
-                  alt={currentTrack.title}
-                  fill
-                  sizes="176px"
-                  className="object-cover"
-                />
+            {currentTrack.reason && (
+              <div className="mt-4 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#52b788]/12 text-[#74d3a4] text-[11px] font-medium">
+                <Sparkles className="w-3 h-3" />
+                <span>{currentTrack.reason}</span>
               </div>
-              <h3 className="text-base font-bold text-white tracking-tight px-4 line-clamp-1">
+            )}
+          </div>
+
+          {/* Title & Offline Action */}
+          <div className="flex items-center justify-between gap-3 mt-6 mb-4">
+            <div className="min-w-0 flex-1">
+              <h3 className="text-xl font-bold text-white truncate">
                 {currentTrack.title}
               </h3>
-              <p className="text-xs text-slate-400 mt-1">{currentTrack.artistName}</p>
-
-              {/* Visualizer bars in sheet */}
-              <div className="mt-3">
-                <AudioVisualizerBars barCount={18} height={20} compact />
-              </div>
+              <p className="text-sm text-[#9ca3af] truncate mt-0.5">
+                {currentTrack.artistName}
+              </p>
+              {offlineNote && (
+                <p className="text-[11px] text-[#74d3a4] mt-1">{offlineNote}</p>
+              )}
             </div>
 
-            {/* Scrubber Progress Bar */}
-            <div className="w-full flex items-center gap-2.5 my-3">
-              <span className="text-[10px] font-mono text-slate-400 w-8 text-right">
-                {formatTime(currentTime)}
-              </span>
-              <div
-                className="relative flex-1 h-2 bg-white/10 rounded-full cursor-pointer py-1"
-                onClick={handleSeek}
-                role="slider"
-                aria-valuenow={currentTime}
-                aria-valuemin={0}
-                aria-valuemax={duration}
-              >
+            <button
+              onClick={handleToggleOffline}
+              className={`p-2.5 rounded-full transition-colors ${
+                cached
+                  ? 'bg-[#52b788]/15 text-[#52b788]'
+                  : 'bg-white/[0.06] text-[#d1d5db]'
+              }`}
+              aria-label={cached ? 'Remove offline copy' : 'Download offline'}
+            >
+              {downloading ? (
+                <Loader2 className="w-5 h-5 animate-spin text-[#52b788]" />
+              ) : cached ? (
+                <CheckCircle2 className="w-5 h-5" />
+              ) : (
+                <Download className="w-5 h-5" />
+              )}
+            </button>
+          </div>
+
+          {/* Buffer-Aware Progress Bar */}
+          <div className="mb-5">
+            <div
+              className="relative w-full h-5 flex items-center cursor-pointer"
+              onClick={handleSeek}
+              role="slider"
+              aria-valuenow={currentTime}
+              aria-valuemin={0}
+              aria-valuemax={duration}
+            >
+              <div className="relative w-full h-1.5 rounded-full bg-white/15 overflow-hidden">
                 <div
-                  className="absolute top-0 bottom-0 left-0 rounded-full transition-all duration-100"
-                  style={{
-                    width: `${progressPercent}%`,
-                    backgroundColor: config.accentColor,
-                  }}
+                  className="absolute inset-y-0 left-0 bg-white/25 transition-all"
+                  style={{ width: `${bufferedPercent}%` }}
+                />
+                <div
+                  className="absolute inset-y-0 left-0 bg-[#52b788]"
+                  style={{ width: `${progressPercent}%` }}
                 />
               </div>
-              <span className="text-[10px] font-mono text-slate-400 w-8">
-                {formatTime(duration)}
+              <div
+                className="absolute w-3.5 h-3.5 rounded-full bg-white shadow -translate-x-1/2"
+                style={{ left: `${progressPercent}%` }}
+              />
+            </div>
+            <div className="flex items-center justify-between text-[11px] font-mono text-[#9ca3af]">
+              <span>{formatTime(currentTime)}</span>
+              <span>
+                {cached
+                  ? 'Offline ready'
+                  : bufferedPercent > 0
+                  ? `${bufferedPercent}% buffered`
+                  : ''}
               </span>
+              <span>{formatTime(duration)}</span>
             </div>
+          </div>
 
-            {/* Playback Transport Buttons */}
-            <div className="flex items-center justify-center gap-6 my-4">
-              <button
-                onClick={toggleShuffle}
-                className={`p-2 rounded-xl transition-colors ${
-                  isShuffle ? 'text-emerald-400' : 'text-slate-400'
-                }`}
-                title="Shuffle"
-              >
-                <Shuffle className="w-5 h-5" />
-              </button>
+          {/* Transport Controls */}
+          <div className="flex items-center justify-between px-2">
+            <button
+              onClick={toggleShuffle}
+              className={`p-2 ${isShuffle ? 'text-[#52b788]' : 'text-[#9ca3af]'}`}
+              aria-label="Shuffle"
+            >
+              <Shuffle className="w-5 h-5" />
+            </button>
 
-              <button
-                onClick={prevTrack}
-                className="p-2 text-slate-300 hover:text-white"
-                title="Previous Track"
-              >
-                <SkipBack className="w-6 h-6" />
-              </button>
+            <button
+              onClick={prevTrack}
+              className="p-2 text-white"
+              aria-label="Previous"
+            >
+              <SkipBack className="w-7 h-7 fill-current" />
+            </button>
 
-              <button
-                onClick={togglePlay}
-                className="w-14 h-14 rounded-full flex items-center justify-center text-white shadow-xl active:scale-95 transition-transform"
-                style={{
-                  backgroundColor: config.accentColor,
-                  boxShadow: `0 8px 24px -4px ${config.accentColor}80`,
-                }}
-                title={isPlaying ? 'Pause' : 'Play'}
-              >
-                {isPlaying ? (
-                  <Pause className="w-6 h-6 fill-white" />
-                ) : (
-                  <Play className="w-6 h-6 fill-white ml-0.5" />
-                )}
-              </button>
+            <button
+              onClick={togglePlay}
+              className="w-16 h-16 rounded-full bg-[#52b788] text-[#08120c] flex items-center justify-center shadow-lg active:scale-95 transition-transform"
+              aria-label={isPlaying ? 'Pause' : 'Play'}
+            >
+              {isPlaying ? (
+                <Pause className="w-7 h-7 fill-current" />
+              ) : (
+                <Play className="w-7 h-7 fill-current ml-1" />
+              )}
+            </button>
 
-              <button
-                onClick={nextTrack}
-                className="p-2 text-slate-300 hover:text-white"
-                title="Next Track"
-              >
-                <SkipForward className="w-6 h-6" />
-              </button>
+            <button
+              onClick={nextTrack}
+              className="p-2 text-white"
+              aria-label="Next"
+            >
+              <SkipForward className="w-7 h-7 fill-current" />
+            </button>
 
-              <button
-                onClick={toggleRepeat}
-                className={`p-2 rounded-xl transition-colors ${
-                  repeatMode !== 'off' ? 'text-emerald-400' : 'text-slate-400'
-                }`}
-                title="Repeat"
-              >
-                {repeatMode === 'one' ? <Repeat1 className="w-5 h-5" /> : <Repeat className="w-5 h-5" />}
-              </button>
-            </div>
-
-            {/* Volume & Utility Buttons */}
-            <div className="flex items-center justify-between pt-3 border-t border-white/10 mt-2">
-              <div className="flex items-center gap-2 flex-1 max-w-[200px]">
-                <button onClick={toggleMute} className="text-slate-400">
-                  {isMuted || volume === 0 ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-                </button>
-                <input
-                  type="range"
-                  min="0"
-                  max="1"
-                  step="0.01"
-                  value={isMuted ? 0 : volume}
-                  onChange={(e) => setVolume(parseFloat(e.target.value))}
-                  className="w-full h-1 bg-white/20 rounded-full appearance-none cursor-pointer"
-                  style={{ accentColor: config.accentColor }}
-                />
-              </div>
-
-              <div className="flex items-center gap-2">
-                <button
-                  onClick={() => {
-                    setIsQueueOpen(true);
-                    setIsMobileExpanded(false);
-                  }}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/10 text-xs font-medium"
-                >
-                  <ListMusic className="w-4 h-4" />
-                  <span>Queue ({queue.length})</span>
-                </button>
-              </div>
-            </div>
-
+            <button
+              onClick={toggleRepeat}
+              className={`p-2 ${repeatMode !== 'off' ? 'text-[#52b788]' : 'text-[#9ca3af]'}`}
+              aria-label="Repeat"
+            >
+              {repeatMode === 'one' ? (
+                <Repeat1 className="w-5 h-5" />
+              ) : (
+                <Repeat className="w-5 h-5" />
+              )}
+            </button>
           </div>
         </div>
       )}
@@ -548,7 +554,7 @@ export default function PersistentPlayer() {
       {/* Queue Drawer */}
       <QueueDrawer isOpen={isQueueOpen} onClose={() => setIsQueueOpen(false)} />
 
-      {/* Custom Stream & File Drop Modal */}
+      {/* Custom Stream Modal */}
       <CustomAudioModal isOpen={isCustomModalOpen} onClose={() => setIsCustomModalOpen(false)} />
     </>
   );

@@ -41,7 +41,7 @@ const DEFAULT_PLAYLIST: Playlist = {
 };
 
 export function PlaylistProvider({ children }: { children: React.ReactNode }) {
-  const { playTrack } = usePlayer();
+  const { playTrack, recordPlaylistSignal } = usePlayer();
   const [playlists, setPlaylists] = useState<Playlist[]>([DEFAULT_PLAYLIST]);
   const [isModalOpen, setIsModalOpen] = useState<boolean>(false);
   const [modalTrack, setModalTrack] = useState<Track | null>(null);
@@ -122,8 +122,9 @@ export function PlaylistProvider({ children }: { children: React.ReactNode }) {
       return updated;
     });
 
+    if (wasAdded) recordPlaylistSignal(track);
     return wasAdded;
-  }, []);
+  }, [recordPlaylistSignal]);
 
   // Remove a track from a playlist
   const removeTrackFromPlaylist = useCallback((playlistId: string, trackId: string) => {

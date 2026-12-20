@@ -48,7 +48,7 @@ export default function AddToPlaylistModal() {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-md animate-in fade-in duration-200">
-      <div className="relative w-full max-w-md p-6 rounded-3xl glass-panel border border-white/20 shadow-2xl bg-[#0c1420]/90 text-white animate-in zoom-in-95 duration-200">
+      <div className="relative w-full max-w-md p-6 rounded-2xl border border-white/[0.08] shadow-2xl bg-[#14161b] text-white">
         
         {/* Close Button */}
         <button

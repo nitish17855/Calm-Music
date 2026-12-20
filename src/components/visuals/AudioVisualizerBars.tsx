@@ -2,48 +2,39 @@
 
 import React from 'react';
 import { usePlayer } from '@/context/PlayerContext';
-import { useMood } from '@/context/MoodContext';
 
 interface AudioVisualizerBarsProps {
   barCount?: number;
-  height?: number; // max height in px
+  height?: number;
   compact?: boolean;
 }
 
 export default function AudioVisualizerBars({
-  barCount = 16,
-  height = 36,
+  barCount = 12,
+  height = 24,
   compact = false,
 }: AudioVisualizerBarsProps) {
   const { frequencyData, isPlaying } = usePlayer();
-  const { config } = useMood();
-
   const bars = frequencyData.slice(0, barCount);
 
   return (
     <div
-      className={`flex items-end gap-[3px] select-none ${
-        compact ? 'h-6 px-1' : 'h-9 px-2'
+      className={`flex items-end gap-[2.5px] select-none ${
+        compact ? 'h-5 px-0.5' : 'h-8 px-1'
       }`}
       aria-hidden="true"
-      title="Live Audio Equalizer"
     >
       {bars.map((val, idx) => {
-        // Height calculated with non-linear curve for musical aesthetic
-        const normalized = Math.min(1, Math.max(0.12, Math.pow(val, 0.85)));
+        const normalized = Math.min(1, Math.max(0.14, Math.pow(val, 0.85)));
         const barHeight = Math.round(normalized * height);
 
         return (
           <div
             key={idx}
-            className="w-[3px] sm:w-[4px] rounded-full transition-all duration-75 ease-out shadow-sm"
+            className="w-[3px] rounded-full transition-all duration-100 ease-out bg-[#52b788]"
             style={{
               height: isPlaying ? `${barHeight}px` : '4px',
-              backgroundColor: config.accentColor,
-              opacity: isPlaying ? 0.45 + val * 0.55 : 0.25,
-              boxShadow: isPlaying && val > 0.4
-                ? `0 0 8px ${config.accentColor}80`
-                : 'none',
+              opacity: isPlaying ? 0.55 + val * 0.45 : 0.25,
             }}
           />
         );
