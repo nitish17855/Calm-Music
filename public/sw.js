@@ -1,5 +1,5 @@
 // Service Worker for Calm Music PWA (Offline Shell + Audio Range Caching)
-const APP_CACHE_NAME = 'calm-music-v6';
+const APP_CACHE_NAME = 'calm-music-v7';
 const AUDIO_CACHE_NAME = 'calm-music-audio-v1';
 const ART_CACHE_NAME = 'calm-music-art-v1';
 
@@ -105,15 +105,17 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 1. Direct audio streams: check offline audio cache first, otherwise stream from network
+  // 1. Direct audio streams: stream natively online (preserves rock-solid background playback),
+  //    and fall back to offline audio cache with Range support when the network fails.
   if (isDirectAudioHost(url) || request.destination === 'audio') {
     event.respondWith(
-      caches.open(AUDIO_CACHE_NAME).then(async (cache) => {
+      fetch(request).catch(async () => {
+        const cache = await caches.open(AUDIO_CACHE_NAME);
         const cached = await cache.match(url);
         if (cached) {
           return buildRangeResponse(request, cached);
         }
-        return fetch(request);
+        return new Response('', { status: 504, statusText: 'Offline' });
       })
     );
     return;

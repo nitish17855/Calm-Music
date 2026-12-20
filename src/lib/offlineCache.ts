@@ -1,6 +1,6 @@
 import { OfflineEntry, OfflineStats, Track } from '@/types';
 
-export const APP_CACHE_NAME = 'calm-music-v6';
+export const APP_CACHE_NAME = 'calm-music-v7';
 export const AUDIO_CACHE_NAME = 'calm-music-audio-v1';
 export const ART_CACHE_NAME = 'calm-music-art-v1';
 

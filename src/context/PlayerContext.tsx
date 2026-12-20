@@ -313,22 +313,25 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
-      // Trigger sequential background caching without blocking UI
-      (async () => {
-        for (const candidate of lookahead) {
-          if (offlineIdsRef.current.has(candidate.id)) continue;
-          if (prefetchedAudioIdsRef.current.has(candidate.id)) continue;
-          prefetchedAudioIdsRef.current.add(candidate.id);
-          try {
-            const res = await cacheTrackAudio(candidate);
-            if (res.ok) {
-              syncOfflineState();
+      // Trigger delayed sequential background caching so playback start & backgrounding never contend for bandwidth
+      window.setTimeout(() => {
+        if (!navigator.onLine) return;
+        (async () => {
+          for (const candidate of lookahead) {
+            if (offlineIdsRef.current.has(candidate.id)) continue;
+            if (prefetchedAudioIdsRef.current.has(candidate.id)) continue;
+            prefetchedAudioIdsRef.current.add(candidate.id);
+            try {
+              const res = await cacheTrackAudio(candidate);
+              if (res.ok) {
+                syncOfflineState();
+              }
+            } catch {
+              // Silent background failure
             }
-          } catch {
-            // Silent background failure
           }
-        }
-      })();
+        })();
+      }, 2500);
     },
     [syncOfflineState]
   );
@@ -359,6 +362,9 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
               }
             } catch (e) {}
           }, 80);
+        } else if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
+          // Prevent background AudioContext suspension from muting direct <audio> playback
+          audioContextRef.current.resume().catch(() => {});
         }
       }
     };
@@ -742,9 +748,11 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  // Handle Play Track (with Cache API playback + taste tracking + prefetching)
+  // Handle Play Track (synchronous play() to preserve user gesture & mobile background playback!)
   const playTrack = useCallback(
     (track: Track, newQueue?: Track[], newAutoplayPool?: Track[]) => {
+      // Update ref synchronously BEFORE any async work so races never abort the new track
+      currentTrackRef.current = track;
       setCurrentTrack(track);
       setBufferedPercent(offlineIdsRef.current.has(track.id) ? 100 : 0);
       setCurrentTime(0);
@@ -833,37 +841,55 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
       if (audioRef.current) {
         initAudioContext();
         if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
-          audioContextRef.current.resume();
+          audioContextRef.current.resume().catch(() => {});
         }
         audioRef.current.loop = false;
 
-        // Check offline Cache API first for instant zero-network playback
-        (async () => {
-          const cachedUrl = await getCachedAudioObjectUrl(track);
-          if (currentTrackRef.current?.id !== track.id) {
-            if (cachedUrl) URL.revokeObjectURL(cachedUrl);
-            return;
-          }
-
-          revokeActiveObjectUrl();
-          if (cachedUrl) {
+        const playFromOfflineCache = () => {
+          getCachedAudioObjectUrl(track).then((cachedUrl) => {
+            if (!cachedUrl) {
+              setIsPlaying(false);
+              return;
+            }
+            if (currentTrackRef.current?.id !== track.id) {
+              URL.revokeObjectURL(cachedUrl);
+              return;
+            }
+            revokeActiveObjectUrl();
             activeObjectUrlRef.current = cachedUrl;
             setBufferedPercent(100);
-            if (audioRef.current) audioRef.current.src = cachedUrl;
-          } else if (audioRef.current) {
-            audioRef.current.src = track.audioUrl;
-          }
+            if (audioRef.current) {
+              audioRef.current.src = cachedUrl;
+              audioRef.current
+                .play()
+                .then(() => setIsPlaying(true))
+                .catch(() => setIsPlaying(false));
+            }
+          });
+        };
 
+        // When strictly offline, play straight from Cache API blob URL
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          playFromOfflineCache();
+        } else {
+          // Online: assign src & call play() SYNCHRONOUSLY to preserve mobile user-gesture
+          // and uninterrupted lock-screen / background MediaSession playback!
+          revokeActiveObjectUrl();
+          audioRef.current.src = track.audioUrl;
           audioRef.current
-            ?.play()
+            .play()
             .then(() => {
               setIsPlaying(true);
             })
             .catch((e) => {
-              console.warn('Playback notice:', e);
-              setIsPlaying(false);
+              console.warn('Playback notice, trying offline cache:', e);
+              if (offlineIdsRef.current.has(track.id)) {
+                playFromOfflineCache();
+              } else {
+                setIsPlaying(false);
+              }
             });
-        })();
+        }
       }
 
       // Trigger silent background caching for current + next 2 queue/autoplay songs
@@ -1397,6 +1423,22 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             }
           } else {
             nextTrack(false);
+          }
+        }}
+        onError={() => {
+          // If network dropped mid-stream and we have a cached copy, switch to it seamlessly
+          const cur = currentTrackRef.current;
+          if (!cur || cur.source === 'youtube' || activeObjectUrlRef.current) return;
+          if (offlineIdsRef.current.has(cur.id)) {
+            getCachedAudioObjectUrl(cur).then((cachedUrl) => {
+              if (!cachedUrl || currentTrackRef.current?.id !== cur.id || !audioRef.current) {
+                if (cachedUrl) URL.revokeObjectURL(cachedUrl);
+                return;
+              }
+              activeObjectUrlRef.current = cachedUrl;
+              audioRef.current.src = cachedUrl;
+              audioRef.current.play().then(() => setIsPlaying(true)).catch(() => {});
+            });
           }
         }}
       />
