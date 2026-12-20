@@ -1,4 +1,5 @@
 import { Track } from '@/types';
+import { parsePlayCount } from '@/lib/utils';
 import CryptoJS from 'crypto-js';
 
 export const CURATED_AMBIENT_TRACKS: Track[] = [
@@ -119,6 +120,7 @@ async function fetchYouTubeScrape(queryStr: string, limit = 12): Promise<Track[]
         const thumb =
           vr.thumbnail?.thumbnails?.[vr.thumbnail.thumbnails.length - 1]?.url ||
           `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+        const playCount = parsePlayCount(vr.viewCountText?.simpleText);
 
         tracks.push({
           id: `yt-${videoId}`,
@@ -130,6 +132,7 @@ async function fetchYouTubeScrape(queryStr: string, limit = 12): Promise<Track[]
           coverUrl: thumb,
           source: 'youtube',
           youtubeId: videoId,
+          playCount,
         });
 
         if (tracks.length >= limit) break;
@@ -344,6 +347,7 @@ export async function searchSaavn(query: string, limit = 12): Promise<Track[]> {
         'https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?auto=format&fit=crop&w=400&q=80';
 
       const duration = parseInt(item.more_info?.duration || '180', 10);
+      const playCount = parsePlayCount(item.play_count);
 
       tracks.push({
         id: `saavn-${item.id}`,
@@ -354,6 +358,7 @@ export async function searchSaavn(query: string, limit = 12): Promise<Track[]> {
         audioUrl: directAudioUrl,
         coverUrl: cover,
         source: 'saavn',
+        playCount,
       });
 
       if (tracks.length >= limit) break;
@@ -362,6 +367,162 @@ export async function searchSaavn(query: string, limit = 12): Promise<Track[]> {
     return tracks;
   } catch (err) {
     console.warn('Saavn search notice:', err);
+    return [];
+  }
+}
+
+function decodeHtmlEntities(str: string): string {
+  return (str || '')
+    .replace(/&quot;/g, '"')
+    .replace(/&#039;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+function upgradeSaavnCover(image?: string): string {
+  return (
+    (image || '')
+      .replace('150x150.jpg', '500x500.jpg')
+      .replace('50x50.jpg', '500x500.jpg') ||
+    'https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?auto=format&fit=crop&w=400&q=80'
+  );
+}
+
+/**
+ * Fetches JioSaavn's native song-radio recommendations (direct 320kbps, offline-cacheable).
+ * IMPORTANT: Do NOT pass api_version=4&ctx=web6dot0 — that returns [].
+ */
+export async function getSaavnRecommendations(pid: string, limit = 15): Promise<Track[]> {
+  try {
+    const cleanPid = pid.replace(/^saavn-/, '').trim();
+    if (!cleanPid) return [];
+
+    const url = `https://www.jiosaavn.com/api.php?__call=reco.getreco&pid=${encodeURIComponent(
+      cleanPid
+    )}&_format=json&_marker=0`;
+
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+      },
+      signal: AbortSignal.timeout(5000),
+      next: { revalidate: 1800 },
+    });
+
+    if (!res.ok) return [];
+
+    const data = await res.json();
+    const list = Array.isArray(data?.[cleanPid])
+      ? data[cleanPid]
+      : Array.isArray(data)
+      ? data
+      : [];
+
+    const tracks: Track[] = [];
+    for (const item of list) {
+      const directAudioUrl = decryptSaavnMediaUrl(item.encrypted_media_url || item.more_info?.encrypted_media_url);
+      if (!directAudioUrl || !item.id) continue;
+
+      const duration = parseInt(item.duration || item.more_info?.duration || '180', 10);
+      const playCount = parsePlayCount(item.play_count);
+
+      tracks.push({
+        id: `saavn-${item.id}`,
+        title: decodeHtmlEntities(item.song || item.title || 'Untitled Song'),
+        artistName: decodeHtmlEntities(
+          item.primary_artists || item.more_info?.primary_artists || item.subtitle || 'Featured Artist'
+        ),
+        albumName: decodeHtmlEntities(item.album || item.more_info?.album || 'Official Studio Audio'),
+        duration: isNaN(duration) ? 180 : duration,
+        audioUrl: directAudioUrl,
+        coverUrl: upgradeSaavnCover(item.image),
+        source: 'saavn',
+        reason: 'Similar song radio',
+        playCount,
+      });
+
+      if (tracks.length >= limit) break;
+    }
+
+    return tracks;
+  } catch (err) {
+    console.warn('Saavn recommendations notice:', err);
+    return [];
+  }
+}
+
+/**
+ * Fetches YouTube's native Radio Mix (list=RD<videoId>) straight from ytInitialData.
+ */
+export async function getYouTubeMixRecommendations(videoId: string, limit = 25): Promise<Track[]> {
+  try {
+    const cleanId = videoId.replace(/^yt-/, '').trim();
+    if (!cleanId) return [];
+
+    const url = `https://www.youtube.com/watch?v=${encodeURIComponent(
+      cleanId
+    )}&list=RD${encodeURIComponent(cleanId)}&start_radio=1`;
+
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Accept-Language': 'en-US,en;q=0.9',
+      },
+      signal: AbortSignal.timeout(6500),
+      next: { revalidate: 1800 },
+    });
+
+    if (!res.ok) return [];
+
+    const html = await res.text();
+    const marker = 'ytInitialData = ';
+    const idx = html.indexOf(marker);
+    if (idx === -1) return [];
+
+    const endIdx = html.indexOf(';</script>', idx);
+    const jsonStr = html.slice(idx + marker.length, endIdx !== -1 ? endIdx : undefined);
+    const data = JSON.parse(jsonStr);
+
+    const items =
+      data.contents?.twoColumnWatchNextResults?.playlist?.playlist?.contents || [];
+    if (!Array.isArray(items)) return [];
+
+    const tracks: Track[] = [];
+    for (const item of items) {
+      const v = item?.playlistPanelVideoRenderer;
+      if (!v || !v.videoId) continue;
+
+      const title = v.title?.simpleText || v.title?.runs?.[0]?.text || 'Untitled Song';
+      const channel =
+        v.longBylineText?.runs?.[0]?.text ||
+        v.shortBylineText?.runs?.[0]?.text ||
+        'YouTube Music';
+      const duration = parseDuration(v.lengthText?.simpleText);
+      const thumbs = v.thumbnail?.thumbnails;
+      const cover =
+        (Array.isArray(thumbs) && thumbs.length > 0 ? thumbs[thumbs.length - 1]?.url : '') ||
+        `https://i.ytimg.com/vi/${v.videoId}/hqdefault.jpg`;
+
+      tracks.push({
+        id: `yt-${v.videoId}`,
+        title,
+        artistName: channel,
+        albumName: 'YouTube Mix Radio',
+        duration,
+        audioUrl: `https://www.youtube.com/watch?v=${v.videoId}`,
+        coverUrl: cover,
+        source: 'youtube',
+        youtubeId: v.videoId,
+        reason: 'YouTube Mix radio',
+      });
+
+      if (tracks.length >= limit) break;
+    }
+
+    return tracks;
+  } catch (err) {
+    console.warn('YouTube Mix recommendations notice:', err);
     return [];
   }
 }

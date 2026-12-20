@@ -1,7 +1,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert';
 import { CURATED_AMBIENT_TRACKS, decryptSaavnMediaUrl } from '../src/services/musicService';
-import { formatTime, normalizeTrackTitle, extractPrimarySinger } from '../src/lib/utils';
+import { formatTime, normalizeTrackTitle, extractPrimarySinger, parsePlayCount, rankSearchResults } from '../src/lib/utils';
 import { isCacheableTrack, formatBytes } from '../src/lib/offlineCache';
 import {
   buildRecommendationQueries,
@@ -121,5 +121,67 @@ describe('Calm Music API - Unit & Route Tests', () => {
     assert.strictEqual(formatTime(65), '1:05');
     assert.strictEqual(formatTime(215), '3:35');
     assert.strictEqual(formatTime(-10), '0:00');
+  });
+
+  test('Native Radio Ranking: preserves and boosts Saavn & YouTube Mix radio tracks', () => {
+    const profile = createEmptyTasteProfile();
+    const saavnRadio: Track = {
+      id: 'saavn-fY2ah9K7',
+      title: 'Chahun Main Ya Naa',
+      artistName: 'Arijit Singh, Palak Muchhal',
+      duration: 304,
+      audioUrl: 'https://aac.saavncdn.com/test_320.mp4',
+      coverUrl: 'https://c.saavncdn.com/test.jpg',
+      source: 'saavn',
+      reason: 'Similar song radio',
+    };
+    const ytMix: Track = {
+      id: 'yt-FJ55SHCzt88',
+      title: 'Humdard',
+      artistName: 'T-Series',
+      duration: 259,
+      audioUrl: 'https://www.youtube.com/watch?v=FJ55SHCzt88',
+      coverUrl: 'https://i.ytimg.com/vi/FJ55SHCzt88/hqdefault.jpg',
+      source: 'youtube',
+      youtubeId: 'FJ55SHCzt88',
+      reason: 'YouTube Mix radio',
+    };
+    const genericYt: Track = {
+      id: 'yt-xyz999',
+      title: 'Random Upload',
+      artistName: 'Unknown Channel',
+      duration: 180,
+      audioUrl: 'https://www.youtube.com/watch?v=xyz999',
+      coverUrl: 'https://i.ytimg.com/vi/xyz999/hqdefault.jpg',
+      source: 'youtube',
+      youtubeId: 'xyz999',
+    };
+
+    const ranked = rankRecommendations([genericYt, ytMix, saavnRadio], profile);
+    assert.strictEqual(ranked[0].id, 'saavn-fY2ah9K7');
+    assert.strictEqual(ranked[0].reason, 'Similar song radio');
+    assert.strictEqual(ranked[1].id, 'yt-FJ55SHCzt88');
+    assert.strictEqual(ranked[1].reason, 'YouTube Mix radio');
+  });
+
+  test('Popularity Ranking: parsePlayCount and rankSearchResults put famous originals on top', () => {
+    assert.strictEqual(parsePlayCount('100737723'), 100737723);
+    assert.strictEqual(parsePlayCount('163,347,056 views'), 163347056);
+    assert.strictEqual(parsePlayCount('4.2M views'), 4200000);
+    assert.strictEqual(parsePlayCount('850K plays'), 850000);
+    assert.strictEqual(parsePlayCount('1.5B views'), 1500000000);
+    assert.strictEqual(parsePlayCount(null), 0);
+
+    const results = [
+      { title: 'Khamoshiyan Karaoke', artistName: 'Random Karaoke', source: 'youtube', playCount: 15000 },
+      { title: 'Khamoshiyan Cover', artistName: 'Small Creator', source: 'saavn', playCount: 400 },
+      { title: 'Khamoshiyan', artistName: 'Arijit Singh', source: 'saavn', playCount: 100737723 },
+      { title: 'Khamoshiyan Full Video', artistName: 'Sony Music India', source: 'youtube', playCount: 163347056 },
+    ];
+
+    const ranked = rankSearchResults(results, 'Khamoshiyan');
+    assert.strictEqual(ranked[0].title, 'Khamoshiyan');
+    assert.strictEqual(ranked[1].title, 'Khamoshiyan Full Video');
+    assert.strictEqual(ranked[ranked.length - 1].title, 'Khamoshiyan Karaoke');
   });
 });

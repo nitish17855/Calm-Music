@@ -453,7 +453,7 @@ export default function LibraryPage() {
               />
             </div>
             <p className="text-[11px] text-[#6b7280]">
-              Note: Direct audio streams (Saavn, Jamendo, Audius) cache cleanly for offline use. Embedded YouTube streams cannot be stored offline by browsers.
+              Note: Direct audio streams (JioSaavn) cache cleanly for offline use. Embedded YouTube streams cannot be stored offline by browsers.
             </p>
           </div>
 

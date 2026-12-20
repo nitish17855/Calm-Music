@@ -29,6 +29,7 @@ export interface Track {
   youtubeId?: string;
   waveform?: number[];
   reason?: string; // Optional recommendation rationale
+  playCount?: number; // JioSaavn play_count or YouTube view count
 }
 
 export type RepeatMode = 'off' | 'all' | 'one';

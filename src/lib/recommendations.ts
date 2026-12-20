@@ -329,11 +329,24 @@ export function scoreTrack(
     reasons.push({ weight: 5, label: timeVibe.moodLabel });
   }
 
-  // 5. Direct-audio source reliability bonus (supports lock-screen, EQ, & offline caching)
-  if (track.source === 'saavn' || track.source === 'jamendo' || track.source === 'audius') {
-    score += 9;
+  // 5. Direct-audio & native radio reliability bonus
+  if (track.source === 'saavn') {
+    score += 12;
   } else if (track.source === 'youtube') {
-    score += 2;
+    score += 4;
+  }
+
+  if (track.reason === 'Similar song radio') {
+    score += 22;
+    reasons.push({ weight: 22, label: 'Similar song radio' });
+  } else if (track.reason === 'YouTube Mix radio') {
+    score += 18;
+    reasons.push({ weight: 18, label: 'YouTube Mix radio' });
+  }
+
+  // Popularity boost so well-known songs beat obscure uploads
+  if (track.playCount && track.playCount > 0) {
+    score += Math.min(24, Math.log10(track.playCount + 1) * 3);
   }
 
   // 6. Offline readiness bonus
@@ -376,7 +389,7 @@ export function scoreTrack(
   reasons.sort((a, b) => b.weight - a.weight);
   return {
     score,
-    reason: reasons[0]?.label || timeVibe.moodLabel,
+    reason: reasons[0]?.label || track.reason || timeVibe.moodLabel,
   };
 }
 

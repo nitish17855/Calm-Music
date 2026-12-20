@@ -641,8 +641,18 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
 
     try {
       const queries = buildRecommendationQueries(track, profile);
-      const url = `/api/music/recommendations?queries=${encodeURIComponent(queries.join('|'))}`;
-      const res = await fetch(url);
+      const params = new URLSearchParams();
+      if (queries.length > 0) params.set('queries', queries.join('|'));
+      if (track) {
+        if (track.source === 'saavn' || track.id.startsWith('saavn-')) {
+          params.set('saavnId', track.id.replace(/^saavn-/, ''));
+        }
+        const ytId = extractYouTubeId(track);
+        if (ytId) {
+          params.set('youtubeId', ytId);
+        }
+      }
+      const res = await fetch(`/api/music/recommendations?${params.toString()}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
       const data = await res.json();

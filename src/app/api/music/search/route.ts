@@ -1,13 +1,11 @@
 import { NextResponse } from 'next/server';
 import {
   searchSaavn,
-  searchJamendo,
-  getJamendoByTag,
-  searchAudius,
   searchYouTube,
   CURATED_AMBIENT_TRACKS,
 } from '@/services/musicService';
 import { Track } from '@/types';
+import { rankSearchResults } from '@/lib/utils';
 
 export const dynamic = 'force-dynamic';
 
@@ -17,36 +15,22 @@ export async function GET(request: Request) {
   const tag = searchParams.get('tag')?.trim() || '';
 
   try {
-    let tracks: Track[] = [];
+    const effectiveQuery = query || (tag ? tag.replace(/\+/g, ' ').trim() : 'chill acoustic lofi');
 
-    if (query) {
-      // Search Saavn (pure 320kbps background audio), YouTube, Audius & Jamendo in parallel
-      const [saavnTracks, ytTracks, audiusTracks, jamendoTracks] = await Promise.all([
-        searchSaavn(query, 14).catch((err) => {
-          console.warn('Saavn search fallback:', err);
-          return [];
-        }),
-        searchYouTube(query, 12).catch((err) => {
-          console.warn('YouTube search fallback:', err);
-          return [];
-        }),
-        searchAudius(query, 8).catch((err) => {
-          console.warn('Audius search fallback:', err);
-          return [];
-        }),
-        searchJamendo(query, 8).catch((err) => {
-          console.warn('Jamendo search fallback:', err);
-          return [];
-        }),
-      ]);
-      tracks = [...saavnTracks, ...ytTracks, ...audiusTracks, ...jamendoTracks];
-    } else if (tag) {
-      tracks = await getJamendoByTag(tag, 24);
-    } else {
-      tracks = await getJamendoByTag('ambient+relaxing', 24);
-    }
+    // Search JioSaavn (320kbps direct background audio, offline-cacheable) & YouTube only
+    const [saavnTracks, ytTracks] = await Promise.all([
+      searchSaavn(effectiveQuery, 16).catch((err) => {
+        console.warn('Saavn search fallback:', err);
+        return [] as Track[];
+      }),
+      searchYouTube(effectiveQuery, 12).catch((err) => {
+        console.warn('YouTube search fallback:', err);
+        return [] as Track[];
+      }),
+    ]);
 
-    // Filter curated library if external search yielded few results
+    let tracks: Track[] = rankSearchResults([...saavnTracks, ...ytTracks], effectiveQuery);
+
     if (tracks.length === 0) {
       if (query) {
         const lowerQ = query.toLowerCase();
@@ -64,7 +48,7 @@ export async function GET(request: Request) {
     return NextResponse.json({
       tracks,
       total: tracks.length,
-      source: 'direct-audio',
+      source: tracks.length > 0 && (saavnTracks.length > 0 || ytTracks.length > 0) ? 'saavn+youtube' : 'curated',
     });
   } catch (error) {
     console.error('Music search route notice:', error);
